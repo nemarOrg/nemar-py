@@ -21,8 +21,10 @@ transfer collaboration and users of the public API never see them.
 
 from __future__ import annotations
 
+import gzip
 import json
 import time
+import zlib
 from typing import Any
 
 import httpx
@@ -41,6 +43,7 @@ def fetch_json(
     policy: RetryPolicy,
     endpoint: DataEndpoint | None = None,
     redirect_origins: tuple[DataEndpoint, ...] = (),
+    gunzip: bool = False,
 ) -> Any:
     """Fetch ``url`` as JSON, retrying per ``policy``.
 
@@ -57,10 +60,13 @@ def fetch_json(
       retry; on exhaustion reshape into ``"Network error when {what}: ..."``.
     * ``json.JSONDecodeError`` / ``UnicodeDecodeError``: reshape
       immediately into ``"Invalid JSON when {what}: {url}"``.
-    * ``httpx.DecodingError`` (a corrupt ``Content-Encoding: gzip`` body):
-      reshape immediately into ``"Invalid compressed body when {what}:
-      {url}"``. Not retried: the bytes themselves are bad, and transport
-      truncation already surfaces as a retryable read error.
+    * A corrupt compressed body (``Content-Encoding: gzip``, or a raw gzip
+      body with ``gunzip=True``): reshape immediately into ``"Invalid
+      compressed body when {what}: {url}"``. Not retried: the bytes
+      themselves are bad, and truncation in transit is a retryable read error.
+
+    ``gunzip=True`` also accepts a body that is itself gzip data, as a
+    static ``.json.gz`` served without ``Content-Encoding`` would be.
 
     On success the final URL (after any redirects) is validated against
     ``endpoint`` when one is supplied. This is the redirect-origin
@@ -99,6 +105,9 @@ def fetch_json(
                 origin.contains(final_url) for origin in redirect_origins
             ):
                 endpoint.assert_within(final_url)
+            body = response.content
+            if gunzip and body.startswith(b"\x1f\x8b"):  # gzip magic number
+                return json.loads(gzip.decompress(body))
             return response.json()
         except policy.retryable_exceptions as exc:
             if attempt == last_attempt:
@@ -107,7 +116,7 @@ def fetch_json(
                 ) from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise TransportError(f"Invalid JSON when {what}: {url}") from exc
-        except httpx.DecodingError as exc:
+        except (httpx.DecodingError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
             raise TransportError(
                 f"Invalid compressed body when {what}: {url}"
             ) from exc
@@ -136,7 +145,7 @@ def _response_detail(response: httpx.Response) -> str:
     """
     try:
         payload = response.json()
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         text = response.text.strip()
         return text[:300] if text else ""
     if isinstance(payload, dict):

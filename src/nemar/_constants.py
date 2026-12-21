@@ -14,6 +14,8 @@ from __future__ import annotations
 import re
 
 DEFAULT_DATA_URL = "https://data.nemar.org/"
+#: Regional virtual-hosted host of the public NEMAR bucket (also presign host).
+NEMAR_S3_HOST = "https://nemar.s3.us-east-2.amazonaws.com"
 DATASET_ID_RE = re.compile(r"^(nm|on)\d{6}$")
 
 #: Suffix for the staging file a transfer writes into before it is renamed

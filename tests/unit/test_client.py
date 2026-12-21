@@ -259,7 +259,7 @@ class TestFetchManifest:
             )
             index = _make_index_obj()
             version = index.versions[0]
-            with pytest.raises(RuntimeError, match="not published on the public"):
+            with pytest.raises(RuntimeError, match="not published on the data"):
                 client.fetch_manifest(index, version)
 
     def test_resolves_manifest_url_through_endpoint(self) -> None:
@@ -398,16 +398,42 @@ class TestFetchManifestTooManyFiles:
         with pytest.raises(EndpointError, match="nemar.s3.us-east-2.amazonaws.com"):
             _fetch_manifest(handler, data_url="https://data.nemar.org:8443/")
 
-    def test_gz_failure_names_gz_and_chains_the_413(self) -> None:
+    def test_default_endpoint_spelled_with_port_trusts_nemar_s3(self) -> None:
+        manifest = _fetch_manifest(
+            _too_many_files_handler([]), data_url="https://data.nemar.org:443/"
+        )
+        assert len(manifest) == len(_FILES)
+
+    def test_mirror_serving_raw_gzip_on_its_origin(self) -> None:
+        """A static files.json.gz without Content-Encoding is gunzipped."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url).endswith("/manifest.json"):
+                return httpx.Response(413, json=_TOO_MANY_FILES, request=request)
+            return httpx.Response(
+                200,
+                content=gzip.compress(json.dumps(_FILES).encode()),
+                headers={"content-type": "application/gzip"},
+                request=request,
+            )
+
+        manifest = _fetch_manifest(handler, data_url="https://mirror.example.org/")
+        assert [f.path for f in manifest] == [f["path"] for f in _FILES]
+
+    def test_gz_failure_names_gz_and_the_413(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             if str(request.url).endswith("/manifest.json"):
                 return httpx.Response(413, json=_TOO_MANY_FILES, request=request)
             return httpx.Response(404, json={"error": "gone"}, request=request)
 
-        with pytest.raises(TransportError, match="via files.json.gz: HTTP 404") as exc:
+        with pytest.raises(TransportError) as exc:
             _fetch_manifest(handler)
+        message = str(exc.value)
+        assert "via files.json.gz: HTTP 404" in message
+        assert "manifest.json answered HTTP 413: too many files" in message
+        assert exc.value.status_code == 404
         assert isinstance(exc.value.__cause__, TransportError)
-        assert exc.value.__cause__.status_code == 413
+        assert exc.value.__cause__.status_code == 404
 
     @pytest.mark.parametrize(
         ("status", "manifest_url"),

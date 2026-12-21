@@ -71,6 +71,7 @@ from nemar._constants import (
     CHUNK_BYTES,
     MULTIPART_CHUNK_BYTES,
     MULTIPART_THRESHOLD_BYTES,
+    NEMAR_S3_HOST,
 )
 from nemar._models import DatasetFile
 from nemar._pool import run_batch
@@ -81,7 +82,6 @@ from nemar.errors import S3Error
 
 NEMAR_S3_BUCKET = "nemar"
 NEMAR_S3_REGION = "us-east-2"
-NEMAR_S3_HOST = "https://nemar.s3.us-east-2.amazonaws.com"
 
 
 def _drain(body: Any, handle: BinaryIO, progress: tqdm) -> None:

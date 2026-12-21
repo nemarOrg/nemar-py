@@ -80,10 +80,11 @@ class DataEndpoint:
         existing parser tests keep matching after delegation.
         """
         if not self.contains(url):
+            # Drop the query so presigned credentials never reach a message.
             raise EndpointError(
-                "Refusing to download a file outside the configured NEMAR "
-                f"data origin: {url}. This downloader is intentionally "
-                f"scoped to {self.url}."
+                "Refusing to fetch a URL outside the configured NEMAR "
+                f"data origin: {url.split('?', 1)[0]}. This downloader is "
+                f"intentionally scoped to {self.url}."
             )
 
     def contains(self, url: str) -> bool:

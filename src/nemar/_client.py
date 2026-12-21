@@ -23,7 +23,7 @@ from urllib.parse import urljoin
 
 import httpx
 
-from nemar._constants import DATASET_ID_RE, DEFAULT_DATA_URL
+from nemar._constants import DATASET_ID_RE, DEFAULT_DATA_URL, NEMAR_S3_HOST
 from nemar._endpoint import DataEndpoint
 from nemar._models import (
     DatasetIndex,
@@ -34,29 +34,10 @@ from nemar._models import (
 from nemar._retry import RetryPolicy
 from nemar._transport import fetch_json
 from nemar._version import __version__
-from nemar.errors import (
-    DatasetIndexError,
-    ManifestError,
-    NemarError,
-    TransportError,
-)
-from nemar.s3 import NEMAR_S3_HOST
+from nemar.errors import DatasetIndexError, ManifestError, TransportError
 
-#: data.nemar.org answers ``manifest.json`` with HTTP 413 when a version has
-#: more files than one response can list (38,000 as of nm000281 v1.0.5). The
-#: 413 body names the sibling ``files.json.gz``, which lists every file with
-#: the same fields as one gzipped JSON array.
-_TOO_MANY_FILES_STATUS = 413
+#: Gzipped sibling listing every file when ``manifest.json`` answers HTTP 413.
 _FULL_MANIFEST_NAME = "files.json.gz"
-
-#: data.nemar.org serves ``files.json.gz`` as a redirect to a presigned URL on
-#: the NEMAR bucket's regional virtual-hosted host (``NEMAR_S3_HOST``). That
-#: host is trusted only behind the default endpoint; a custom ``data_url``
-#: mirror must keep the whole fetch on its own origin. If the presign host
-#: ever changes, the fallback fails closed with ``EndpointError``.
-_FULL_MANIFEST_REDIRECT_ORIGINS = {
-    DEFAULT_DATA_URL: (DataEndpoint.from_url(NEMAR_S3_HOST),),
-}
 
 
 class NEMARClient:
@@ -181,17 +162,18 @@ class NEMARClient:
         "Version not published" sentinel into a human-readable error, and
         parses the result into a :class:`VersionManifest`.
 
-        When the version has too many files for ``manifest.json`` (HTTP 413),
-        the full listing is read from the sibling ``files.json.gz`` instead
-        (see ``_FULL_MANIFEST_REDIRECT_ORIGINS`` for the S3 redirect).
+        When the version has too many files for ``manifest.json`` (HTTP 413,
+        over 38,000 as of nm000281 v1.0.5), the full listing is read from the
+        sibling ``files.json.gz`` instead. data.nemar.org redirects that to a
+        presigned URL on ``NEMAR_S3_HOST``, which is trusted only behind the
+        default endpoint: a mirror must serve it on its own origin. If the
+        presign host changes, the fallback fails closed with ``EndpointError``.
         """
         manifest_url = self._endpoint.url_for(version.manifest_url)
         what = (
             f"retrieving NEMAR manifest for {dataset_index.dataset_id} "
             f"{version.version}"
         )
-        too_many_files: TransportError | None = None
-        payload: Any = None
         try:
             payload = fetch_json(
                 self._client,
@@ -205,17 +187,19 @@ class NEMARClient:
                 raise ManifestError(
                     f"NEMAR advertises {dataset_index.dataset_id} {version.version} "
                     f"at {manifest_url}, but that version is not published on the "
-                    "public data endpoint yet. Manifests are read only through "
-                    "the configured data endpoint."
+                    "data endpoint yet."
                 ) from exc
             if not (
                 isinstance(exc, TransportError)
-                and exc.status_code == _TOO_MANY_FILES_STATUS
+                and exc.status_code == 413
                 and httpx.URL(manifest_url).path.endswith("/manifest.json")
             ):
                 raise
-            too_many_files = exc
-        if too_many_files is not None:
+            s3_origins = (
+                (DataEndpoint.from_url(NEMAR_S3_HOST),)
+                if self._endpoint.contains(DEFAULT_DATA_URL)
+                else ()
+            )
             try:
                 payload = fetch_json(
                     self._client,
@@ -223,12 +207,14 @@ class NEMARClient:
                     what=f"{what} via {_FULL_MANIFEST_NAME}",
                     policy=self._policy,
                     endpoint=self._endpoint,
-                    redirect_origins=_FULL_MANIFEST_REDIRECT_ORIGINS.get(
-                        self._endpoint.url, ()
-                    ),
+                    redirect_origins=s3_origins,
+                    gunzip=True,
                 )
-            except NemarError as exc:
-                raise exc from too_many_files
+            except TransportError as gz_exc:
+                raise TransportError(
+                    f"{gz_exc} (manifest.json answered HTTP 413: too many files)",
+                    status_code=gz_exc.status_code,
+                ) from gz_exc
         return VersionManifest.parse(
             payload,
             manifest_url=manifest_url,
