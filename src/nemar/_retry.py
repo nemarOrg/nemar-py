@@ -49,6 +49,7 @@ def parse_retry_after(value: str | None) -> float | None:
         return 0.0
     return min(delta, _MAX_RETRY_AFTER)
 
+
 _DEFAULT_RETRYABLE_STATUS: frozenset[int] = frozenset(
     {408, 429, 500, 502, 503, 504, 522, 524}
 )
@@ -90,7 +91,14 @@ class _RetryableError(Exception):
     translates it into a final transport/transfer error once retries
     exhaust. Lives here so both loops share the same vocabulary without
     importing each other.
+
+    ``status_code`` carries the HTTP status when the retry was triggered by
+    a retryable status, and is ``None`` otherwise.
     """
+
+    def __init__(self, *args: object, status_code: int | None = None) -> None:
+        super().__init__(*args)
+        self.status_code = status_code
 
 
 class _RetryFreshError(_RetryableError):

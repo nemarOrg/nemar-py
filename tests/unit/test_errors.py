@@ -72,8 +72,16 @@ def test_local_version_mismatch_is_also_file_exists_error():
 def test_endpoint_assert_within_raises_endpoint_error():
     """Off-origin URLs raise EndpointError, not bare RuntimeError."""
     endpoint = DataEndpoint.from_url("https://data.nemar.org/")
-    with pytest.raises(EndpointError, match="Refusing to download a file"):
+    with pytest.raises(EndpointError, match="Refusing to fetch a URL"):
         endpoint.assert_within("https://elsewhere.example.com/file")
+
+
+def test_endpoint_error_omits_presigned_query():
+    endpoint = DataEndpoint.from_url("https://data.nemar.org/")
+    with pytest.raises(EndpointError) as info:
+        endpoint.assert_within("https://elsewhere.example.com/f?X-Amz-Signature=s")
+    assert "X-Amz-Signature" not in str(info.value)
+    assert "https://elsewhere.example.com/f." in str(info.value)
 
 
 def test_top_level_keeps_root_and_fallback_errors():

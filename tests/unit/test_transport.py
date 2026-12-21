@@ -11,6 +11,7 @@ integration suite covers the real-server path.
 
 from __future__ import annotations
 
+import gzip
 from unittest import mock
 from unittest.mock import MagicMock
 
@@ -23,6 +24,7 @@ from nemar._transport import (
     _response_detail,
     fetch_json,
 )
+from nemar.errors import TransportError
 
 
 def _one_shot_policy() -> RetryPolicy:
@@ -134,7 +136,7 @@ def test_fetch_json_rejects_off_origin_redirect() -> None:
     with httpx.Client(transport=transport, follow_redirects=True) as client:
         with pytest.raises(
             RuntimeError,
-            match="Refusing to download a file outside the configured NEMAR",
+            match="Refusing to fetch a URL outside the configured NEMAR",
         ):
             fetch_json(
                 client,
@@ -142,6 +144,209 @@ def test_fetch_json_rejects_off_origin_redirect() -> None:
                 what="testing",
                 policy=_one_shot_policy(),
                 endpoint=endpoint,
+            )
+
+
+def test_fetch_json_error_carries_status_code() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(413, json={"error": "too many"}, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(TransportError) as excinfo:
+            fetch_json(
+                client,
+                url="https://data.nemar.org/x",
+                what="testing",
+                policy=_one_shot_policy(),
+            )
+    assert excinfo.value.status_code == 413
+
+
+def test_fetch_json_allows_redirect_to_listed_origin() -> None:
+    """``redirect_origins`` widens the post-redirect check for one fetch."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "data.nemar.org":
+            return httpx.Response(
+                302,
+                headers={"location": "https://bucket.example.com/x.json"},
+                request=request,
+            )
+        return httpx.Response(200, json={"ok": True}, request=request)
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
+        result = fetch_json(
+            client,
+            url="https://data.nemar.org/x",
+            what="testing",
+            policy=_one_shot_policy(),
+            endpoint=DataEndpoint.from_url("https://data.nemar.org/"),
+            redirect_origins=(DataEndpoint.from_url("https://bucket.example.com"),),
+        )
+    assert result == {"ok": True}
+
+
+def test_fetch_json_reshapes_corrupt_content_encoding() -> None:
+    """A corrupt ``Content-Encoding: gzip`` body is a TransportError, not retried."""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(
+            200,
+            headers={"content-encoding": "gzip"},
+            stream=httpx.ByteStream(b"\x1f\x8b" + b"\x00" * 20),
+            request=request,
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(
+            TransportError, match="Invalid compressed body when testing"
+        ):
+            fetch_json(
+                client,
+                url="https://data.nemar.org/files.json.gz",
+                what="testing",
+                policy=_two_shot_policy(),
+            )
+    assert calls["n"] == 1
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (gzip.compress(b'[{"path": "a"}]'), [{"path": "a"}]),
+        (b'[{"path": "a"}]', [{"path": "a"}]),
+    ],
+)
+def test_fetch_json_gunzip_accepts_raw_gzip_or_plain(body, expected) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_json(
+            client,
+            url="https://data.nemar.org/files.json.gz",
+            what="testing",
+            policy=_one_shot_policy(),
+            gunzip=True,
+        )
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        gzip.compress(b"[1, 2, 3]")[:-12],  # truncated stream
+        b"\x1f\x8b" + b"\x00" * 20,  # gzip magic, garbage header
+    ],
+)
+def test_fetch_json_gunzip_reports_corrupt_raw_gzip(body: bytes) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(
+            TransportError, match="Invalid compressed body when testing"
+        ):
+            fetch_json(
+                client,
+                url="https://data.nemar.org/files.json.gz",
+                what="testing",
+                policy=_one_shot_policy(),
+                gunzip=True,
+            )
+
+
+def test_fetch_json_gunzip_refuses_body_over_the_cap(monkeypatch) -> None:
+    monkeypatch.setattr("nemar._transport._MAX_GUNZIP_BYTES", 10)
+    body = gzip.compress(b"[" + b"0, " * 100 + b"0]")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(
+            TransportError, match="Invalid compressed body when testing"
+        ):
+            fetch_json(
+                client,
+                url="https://data.nemar.org/files.json.gz",
+                what="testing",
+                policy=_one_shot_policy(),
+                gunzip=True,
+            )
+
+
+def test_fetch_json_reshapes_other_httpx_errors() -> None:
+    """TooManyRedirects (not retryable) becomes a TransportError."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302, headers={"location": str(request.url)}, request=request
+        )
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
+        with pytest.raises(TransportError, match="Error when testing") as excinfo:
+            fetch_json(
+                client,
+                url="https://data.nemar.org/x",
+                what="testing",
+                policy=_one_shot_policy(),
+            )
+    assert isinstance(excinfo.value.__cause__, httpx.TooManyRedirects)
+
+
+def test_fetch_json_retry_exhaustion_carries_status_code() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, request=request)
+
+    with mock.patch("nemar._transport.time.sleep"):
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(TransportError, match="Retryable error") as excinfo:
+                fetch_json(
+                    client,
+                    url="https://data.nemar.org/x",
+                    what="testing",
+                    policy=_two_shot_policy(),
+                )
+    assert excinfo.value.status_code == 503
+
+
+def test_fetch_json_http_error_with_non_utf8_body_keeps_status() -> None:
+    """A proxy's latin-1 error page still yields the HTTP status."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            413, content="<h1>Trop grand é</h1>".encode("latin-1"), request=request
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(TransportError, match="HTTP 413") as excinfo:
+            fetch_json(
+                client,
+                url="https://data.nemar.org/x",
+                what="testing",
+                policy=_one_shot_policy(),
+            )
+    assert excinfo.value.status_code == 413
+
+
+def test_fetch_json_reports_non_utf8_body_as_invalid_json() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b'{"a": "\xff"}', request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(TransportError, match="Invalid JSON when testing"):
+            fetch_json(
+                client,
+                url="https://data.nemar.org/x",
+                what="testing",
+                policy=_one_shot_policy(),
             )
 
 
@@ -216,7 +421,7 @@ def test_fetch_json_runs_origin_check_on_success_path() -> None:
     with httpx.Client(transport=transport) as client:
         with pytest.raises(
             RuntimeError,
-            match="Refusing to download a file outside the configured NEMAR",
+            match="Refusing to fetch a URL outside the configured NEMAR",
         ):
             fetch_json(
                 client,

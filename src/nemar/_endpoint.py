@@ -6,6 +6,13 @@ configured data origin, and :func:`nemar._transport.fetch_json` calls
 :meth:`assert_within` on the *final* URL so a redirect cannot silently move
 a JSON fetch to another host.
 
+One exception: a version with more than 38,000 files makes ``manifest.json``
+answer HTTP 413, and the client then reads the sibling ``files.json.gz``,
+which data.nemar.org redirects to a presigned URL on the NEMAR S3 bucket.
+That one fetch may also land on ``nemar.s3.us-east-2.amazonaws.com``, and
+only behind the default ``https://data.nemar.org/`` endpoint (see
+:mod:`nemar._client`).
+
 It is intentionally **not** applied to file-byte URLs. Real NEMAR manifests
 advertise off-origin byte sources by design — ``nemar.s3.us-east-2.amazonaws.com``
 for annexed content and ``raw.githubusercontent.com`` for git-tracked
@@ -23,6 +30,7 @@ Public surface (kept small on purpose):
 - :meth:`DataEndpoint.assert_within` raises :class:`~nemar.errors.EndpointError`
   when a URL does not share the endpoint's scheme + netloc (used on the JSON
   control plane's post-redirect URL).
+- :meth:`DataEndpoint.contains` is the boolean form of that same-origin test.
 - :meth:`DataEndpoint.url_for` is an :func:`urllib.parse.urljoin` shim
   against the normalized endpoint URL.
 """
@@ -66,19 +74,20 @@ class DataEndpoint:
         return cls(url=normalized, scheme=parsed.scheme, netloc=parsed.netloc)
 
     def assert_within(self, url: str) -> None:
-        """Raise :class:`EndpointError` if ``url`` is not on this endpoint's origin.
+        """Raise :class:`EndpointError` if ``url`` is not on this endpoint's origin."""
+        if not self.contains(url):
+            # Drop the query so presigned credentials never reach a message.
+            raise EndpointError(
+                "Refusing to fetch a URL outside the configured NEMAR "
+                f"data origin: {url.split('?', 1)[0]}. This downloader is "
+                f"intentionally scoped to {self.url}."
+            )
 
-        The message wording matches ``_models._validate_data_origin`` so the
-        existing parser tests keep matching after delegation.
-        """
+    def contains(self, url: str) -> bool:
+        """Return whether ``url`` shares this endpoint's scheme + netloc."""
         parsed = httpx.URL(url)
         origin = httpx.URL(self.url)
-        if (parsed.scheme, parsed.netloc) != (origin.scheme, origin.netloc):
-            raise EndpointError(
-                "Refusing to download a file outside the configured NEMAR "
-                f"data origin: {url}. This downloader is intentionally "
-                f"scoped to {self.url}."
-            )
+        return (parsed.scheme, parsed.netloc) == (origin.scheme, origin.netloc)
 
     def url_for(self, relative_or_absolute: str) -> str:
         """Resolve ``relative_or_absolute`` against the endpoint URL.

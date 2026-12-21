@@ -102,7 +102,7 @@ class TestDownloadOneAcceptsEndpoint:
             size=1,
         )
 
-        with pytest.raises(EndpointError, match="Refusing to download"):
+        with pytest.raises(EndpointError, match="Refusing to fetch"):
             download_one(
                 evil_file,
                 tmp_path / "legit.bin",

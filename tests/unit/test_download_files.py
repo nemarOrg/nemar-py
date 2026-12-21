@@ -204,7 +204,7 @@ def test_endpoint_supplied_rejects_off_origin_file(tmp_path: Path) -> None:
         size=1,
     )
 
-    with pytest.raises(EndpointError, match="Refusing to download"):
+    with pytest.raises(EndpointError, match="Refusing to fetch"):
         download_files(
             [ok_file, evil_file],
             tmp_path,

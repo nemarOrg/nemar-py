@@ -38,7 +38,7 @@ def test_endpoint_off_origin_is_a_runtime_error():
     """``except RuntimeError`` still catches off-origin URL refusal, with a
     useful message — not just a typed-but-blank exception."""
     endpoint = DataEndpoint.from_url("https://data.nemar.org/")
-    with pytest.raises(RuntimeError, match="Refusing to download a file") as info:
+    with pytest.raises(RuntimeError, match="Refusing to fetch a URL") as info:
         endpoint.assert_within("https://elsewhere.example.com/")
     assert isinstance(info.value, EndpointError)
     assert isinstance(info.value, NemarError)
