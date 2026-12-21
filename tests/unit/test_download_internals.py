@@ -287,7 +287,7 @@ def test_download_uses_data_endpoint_until_manifest(
 
     monkeypatch.setattr(httpx, "Client", Client)
 
-    with pytest.raises(RuntimeError, match="will not fall back to S3"):
+    with pytest.raises(RuntimeError, match="not published on the public"):
         download(dataset="nm000132", tag="latest", target_dir=tmp_path)
 
     assert calls[:3] == [

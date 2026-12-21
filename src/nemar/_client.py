@@ -34,15 +34,29 @@ from nemar._models import (
 from nemar._retry import RetryPolicy
 from nemar._transport import fetch_json
 from nemar._version import __version__
-from nemar.errors import DatasetIndexError, ManifestError, TransportError
+from nemar.errors import (
+    DatasetIndexError,
+    ManifestError,
+    NemarError,
+    TransportError,
+)
 from nemar.s3 import NEMAR_S3_HOST
 
-#: HTTP status data.nemar.org answers ``manifest.json`` with when a version
-#: has more files than one response can list (38,000 as of v1.0.5 of
-#: nm000281). The 413 body names ``files.json.gz``, a sibling that lists every
-#: file with the same fields as one gzipped JSON array.
+#: data.nemar.org answers ``manifest.json`` with HTTP 413 when a version has
+#: more files than one response can list (38,000 as of nm000281 v1.0.5). The
+#: 413 body names the sibling ``files.json.gz``, which lists every file with
+#: the same fields as one gzipped JSON array.
 _TOO_MANY_FILES_STATUS = 413
 _FULL_MANIFEST_NAME = "files.json.gz"
+
+#: data.nemar.org serves ``files.json.gz`` as a redirect to a presigned URL on
+#: the NEMAR bucket's regional virtual-hosted host (``NEMAR_S3_HOST``). That
+#: host is trusted only behind the default endpoint; a custom ``data_url``
+#: mirror must keep the whole fetch on its own origin. If the presign host
+#: ever changes, the fallback fails closed with ``EndpointError``.
+_FULL_MANIFEST_REDIRECT_ORIGINS = {
+    DEFAULT_DATA_URL: (DataEndpoint.from_url(NEMAR_S3_HOST),),
+}
 
 
 class NEMARClient:
@@ -168,15 +182,16 @@ class NEMARClient:
         parses the result into a :class:`VersionManifest`.
 
         When the version has too many files for ``manifest.json`` (HTTP 413),
-        the full listing is read from the sibling ``files.json.gz`` instead.
-        data.nemar.org redirects that to a presigned URL on the NEMAR S3
-        bucket, so that one fetch may also land on the S3 origin.
+        the full listing is read from the sibling ``files.json.gz`` instead
+        (see ``_FULL_MANIFEST_REDIRECT_ORIGINS`` for the S3 redirect).
         """
         manifest_url = self._endpoint.url_for(version.manifest_url)
         what = (
             f"retrieving NEMAR manifest for {dataset_index.dataset_id} "
             f"{version.version}"
         )
+        too_many_files: TransportError | None = None
+        payload: Any = None
         try:
             payload = fetch_json(
                 self._client,
@@ -190,22 +205,30 @@ class NEMARClient:
                 raise ManifestError(
                     f"NEMAR advertises {dataset_index.dataset_id} {version.version} "
                     f"at {manifest_url}, but that version is not published on the "
-                    "public data endpoint yet. This downloader only uses "
-                    "data.nemar.org and will not fall back to S3."
+                    "public data endpoint yet. Manifests are read only through "
+                    "the configured data endpoint."
                 ) from exc
             if not (
                 isinstance(exc, TransportError)
                 and exc.status_code == _TOO_MANY_FILES_STATUS
+                and httpx.URL(manifest_url).path.endswith("/manifest.json")
             ):
                 raise
-            payload = fetch_json(
-                self._client,
-                url=urljoin(manifest_url, _FULL_MANIFEST_NAME),
-                what=what,
-                policy=self._policy,
-                endpoint=self._endpoint,
-                redirect_origins=(DataEndpoint.from_url(NEMAR_S3_HOST),),
-            )
+            too_many_files = exc
+        if too_many_files is not None:
+            try:
+                payload = fetch_json(
+                    self._client,
+                    url=urljoin(manifest_url, _FULL_MANIFEST_NAME),
+                    what=f"{what} via {_FULL_MANIFEST_NAME}",
+                    policy=self._policy,
+                    endpoint=self._endpoint,
+                    redirect_origins=_FULL_MANIFEST_REDIRECT_ORIGINS.get(
+                        self._endpoint.url, ()
+                    ),
+                )
+            except NemarError as exc:
+                raise exc from too_many_files
         return VersionManifest.parse(
             payload,
             manifest_url=manifest_url,

@@ -6,6 +6,13 @@ configured data origin, and :func:`nemar._transport.fetch_json` calls
 :meth:`assert_within` on the *final* URL so a redirect cannot silently move
 a JSON fetch to another host.
 
+One exception: a version with more than 38,000 files makes ``manifest.json``
+answer HTTP 413, and the client then reads the sibling ``files.json.gz``,
+which data.nemar.org redirects to a presigned URL on the NEMAR S3 bucket.
+That one fetch may also land on ``nemar.s3.us-east-2.amazonaws.com``, and
+only behind the default ``https://data.nemar.org/`` endpoint (see
+:mod:`nemar._client`).
+
 It is intentionally **not** applied to file-byte URLs. Real NEMAR manifests
 advertise off-origin byte sources by design — ``nemar.s3.us-east-2.amazonaws.com``
 for annexed content and ``raw.githubusercontent.com`` for git-tracked

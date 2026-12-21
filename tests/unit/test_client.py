@@ -259,7 +259,7 @@ class TestFetchManifest:
             )
             index = _make_index_obj()
             version = index.versions[0]
-            with pytest.raises(RuntimeError, match="will not fall back to S3"):
+            with pytest.raises(RuntimeError, match="not published on the public"):
                 client.fetch_manifest(index, version)
 
     def test_resolves_manifest_url_through_endpoint(self) -> None:
@@ -325,14 +325,34 @@ _TOO_MANY_FILES = {
 }
 
 
-def _gz_response(request: httpx.Request, *, content_encoding: bool) -> httpx.Response:
-    """Serve ``_FILES`` gzipped, as S3 does (Content-Encoding) or as a raw .gz."""
-    body = gzip.compress(json.dumps(_FILES).encode())
-    if content_encoding:
-        headers = {"content-type": "application/json", "content-encoding": "gzip"}
-    else:
-        headers = {"content-type": "application/gzip"}
-    return httpx.Response(200, content=body, headers=headers, request=request)
+def _too_many_files_handler(captured_urls: list[str], s3_url: str = _S3_GZ_URL):
+    """Mimic data.nemar.org: 413 on manifest.json, gz via a 302 to S3."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        captured_urls.append(url)
+        if url.endswith("/manifest.json"):
+            return httpx.Response(413, json=_TOO_MANY_FILES, request=request)
+        if url.endswith("/files.json.gz"):
+            return httpx.Response(302, headers={"location": s3_url}, request=request)
+        # S3 serves the object with Content-Encoding: gzip, decoded by httpx.
+        return httpx.Response(
+            200,
+            content=gzip.compress(json.dumps(_FILES).encode()),
+            headers={"content-type": "application/json", "content-encoding": "gzip"},
+            request=request,
+        )
+
+    return handler
+
+
+def _fetch_manifest(handler, data_url: str = "https://data.nemar.org/"):
+    with NEMARClient(data_url=data_url, max_retries=0) as client:
+        client._client = httpx.Client(
+            transport=httpx.MockTransport(handler), follow_redirects=True
+        )
+        index = _make_index_obj()
+        return client.fetch_manifest(index, index.versions[0])
 
 
 class TestFetchManifestTooManyFiles:
@@ -343,28 +363,9 @@ class TestFetchManifestTooManyFiles:
     data.nemar.org serves as a redirect to a presigned NEMAR S3 URL.
     """
 
-    @pytest.mark.parametrize("content_encoding", [True, False])
-    def test_413_falls_back_to_files_json_gz(self, content_encoding: bool) -> None:
+    def test_413_falls_back_to_files_json_gz(self) -> None:
         captured_urls: list[str] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            url = str(request.url)
-            captured_urls.append(url)
-            if url == _MANIFEST_URL:
-                return httpx.Response(413, json=_TOO_MANY_FILES, request=request)
-            if url == _GZ_URL:
-                return httpx.Response(
-                    302, headers={"location": _S3_GZ_URL}, request=request
-                )
-            assert url == _S3_GZ_URL
-            return _gz_response(request, content_encoding=content_encoding)
-
-        with NEMARClient(max_retries=0) as client:
-            client._client = httpx.Client(
-                transport=httpx.MockTransport(handler), follow_redirects=True
-            )
-            index = _make_index_obj()
-            manifest = client.fetch_manifest(index, index.versions[0])
+        manifest = _fetch_manifest(_too_many_files_handler(captured_urls))
 
         assert captured_urls == [_MANIFEST_URL, _GZ_URL, _S3_GZ_URL]
         assert [f.path for f in manifest] == [f["path"] for f in _FILES]
@@ -379,49 +380,60 @@ class TestFetchManifestTooManyFiles:
             captured_urls.append(str(request.url))
             return httpx.Response(200, json=_FILES, request=request)
 
-        with NEMARClient(max_retries=0) as client:
-            client._client = httpx.Client(transport=httpx.MockTransport(handler))
-            index = _make_index_obj()
-            manifest = client.fetch_manifest(index, index.versions[0])
+        manifest = _fetch_manifest(handler)
 
         assert captured_urls == [_MANIFEST_URL]
         assert [f.path for f in manifest] == [f["path"] for f in _FILES]
 
     def test_gz_redirect_off_nemar_origins_is_rejected(self) -> None:
+        handler = _too_many_files_handler(
+            [], s3_url="https://evil.example.com/stolen.json"
+        )
+        with pytest.raises(EndpointError, match="evil.example.com"):
+            _fetch_manifest(handler)
+
+    def test_mirror_endpoint_does_not_trust_nemar_s3(self) -> None:
+        """The S3 redirect is allowed only behind the default endpoint."""
+        handler = _too_many_files_handler([])
+        with pytest.raises(EndpointError, match="nemar.s3.us-east-2.amazonaws.com"):
+            _fetch_manifest(handler, data_url="https://data.nemar.org:8443/")
+
+    def test_gz_failure_names_gz_and_chains_the_413(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
-            url = str(request.url)
-            if url == _MANIFEST_URL:
+            if str(request.url).endswith("/manifest.json"):
                 return httpx.Response(413, json=_TOO_MANY_FILES, request=request)
-            if url == _GZ_URL:
-                return httpx.Response(
-                    302,
-                    headers={"location": "https://evil.example.com/files.json.gz"},
-                    request=request,
-                )
-            return _gz_response(request, content_encoding=True)
+            return httpx.Response(404, json={"error": "gone"}, request=request)
 
-        with NEMARClient(max_retries=0) as client:
-            client._client = httpx.Client(
-                transport=httpx.MockTransport(handler), follow_redirects=True
-            )
-            index = _make_index_obj()
-            with pytest.raises(EndpointError, match="evil.example.com"):
-                client.fetch_manifest(index, index.versions[0])
+        with pytest.raises(TransportError, match="via files.json.gz: HTTP 404") as exc:
+            _fetch_manifest(handler)
+        assert isinstance(exc.value.__cause__, TransportError)
+        assert exc.value.__cause__.status_code == 413
 
-    def test_other_http_errors_are_not_retried_as_gz(self) -> None:
+    @pytest.mark.parametrize(
+        ("status", "manifest_url"),
+        [
+            (403, "nm000132/v1.0.0/manifest.json"),
+            (413, "nm000132/v1.0.0/listing.json"),
+        ],
+    )
+    def test_no_fallback_without_413_on_manifest_json(
+        self, status: int, manifest_url: str
+    ) -> None:
         captured_urls: list[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             captured_urls.append(str(request.url))
-            return httpx.Response(403, json={"error": "nope"}, request=request)
+            return httpx.Response(status, json={"error": "nope"}, request=request)
 
         with NEMARClient(max_retries=0) as client:
             client._client = httpx.Client(transport=httpx.MockTransport(handler))
-            index = _make_index_obj()
-            with pytest.raises(TransportError, match="HTTP 403"):
+            index = _make_index_obj(
+                versions=[{"version": "v1.0.0", "manifest_url": manifest_url}]
+            )
+            with pytest.raises(TransportError, match=f"HTTP {status}"):
                 client.fetch_manifest(index, index.versions[0])
 
-        assert captured_urls == [_MANIFEST_URL]
+        assert captured_urls == [f"https://data.nemar.org/{manifest_url}"]
 
 
 class TestEndpointProperty:

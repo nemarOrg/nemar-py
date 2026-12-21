@@ -50,9 +50,9 @@ class TransportError(NemarError):
     non-retryable HTTP error response, and is ``None`` otherwise.
     """
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
-        """Store ``message`` and the optional HTTP ``status_code``."""
-        super().__init__(message)
+    def __init__(self, *args: object, status_code: int | None = None) -> None:
+        """Keep ``RuntimeError``'s arguments and the optional ``status_code``."""
+        super().__init__(*args)
         self.status_code = status_code
 
 

@@ -204,6 +204,14 @@ def test_compact_manifest_downloads_git_and_annex_bytes(tmp_path) -> None:
 )
 def test_fetch_manifest_over_file_limit_uses_files_json_gz() -> None:
     """nm000281 v1.0.5 has >38,000 files, so manifest.json answers 413."""
+    direct = httpx.get(
+        "https://data.nemar.org/nm000281/v1.0.5/manifest.json", timeout=30.0
+    )
+    if direct.status_code != 413:
+        pytest.skip(
+            f"manifest.json answered HTTP {direct.status_code}, not 413; the "
+            "server's file limit changed, so this no longer tests the fallback."
+        )
     with nemar.NEMARClient() as client:
         index = client.fetch_index("nm000281")
         manifest = client.fetch_manifest(index, index.resolve_version("v1.0.5"))

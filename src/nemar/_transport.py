@@ -21,10 +21,8 @@ transfer collaboration and users of the public API never see them.
 
 from __future__ import annotations
 
-import gzip
 import json
 import time
-import zlib
 from typing import Any
 
 import httpx
@@ -33,8 +31,6 @@ from tqdm.auto import tqdm
 from nemar._endpoint import DataEndpoint
 from nemar._retry import RetryPolicy, _RetryableError, parse_retry_after
 from nemar.errors import TransportError
-
-_GZIP_MAGIC = b"\x1f\x8b"
 
 
 def fetch_json(
@@ -59,12 +55,12 @@ def fetch_json(
       {what}: HTTP {status} {detail}"``.
     * Retryable transport exception (per ``policy.retryable_exceptions``):
       retry; on exhaustion reshape into ``"Network error when {what}: ..."``.
-    * ``json.JSONDecodeError``: reshape immediately into
-      ``"Invalid JSON when {what}: {url}"``.
-
-    A body that is itself gzip data (a ``.json.gz`` object served without
-    ``Content-Encoding: gzip``) is decompressed before parsing; a corrupt
-    one is reshaped into ``"Invalid gzip when {what}: {url}"``.
+    * ``json.JSONDecodeError`` / ``UnicodeDecodeError``: reshape
+      immediately into ``"Invalid JSON when {what}: {url}"``.
+    * ``httpx.DecodingError`` (a corrupt ``Content-Encoding: gzip`` body):
+      reshape immediately into ``"Invalid compressed body when {what}:
+      {url}"``. Not retried: the bytes themselves are bad, and transport
+      truncation already surfaces as a retryable read error.
 
     On success the final URL (after any redirects) is validated against
     ``endpoint`` when one is supplied. This is the redirect-origin
@@ -103,16 +99,18 @@ def fetch_json(
                 origin.contains(final_url) for origin in redirect_origins
             ):
                 endpoint.assert_within(final_url)
-            return _decode_json(response.content)
+            return response.json()
         except policy.retryable_exceptions as exc:
             if attempt == last_attempt:
                 raise TransportError(
                     f"Network error when {what}: {exc}"
                 ) from exc
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise TransportError(f"Invalid JSON when {what}: {url}") from exc
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-            raise TransportError(f"Invalid gzip when {what}: {url}") from exc
+        except httpx.DecodingError as exc:
+            raise TransportError(
+                f"Invalid compressed body when {what}: {url}"
+            ) from exc
         except _RetryableError as exc:
             if attempt == last_attempt:
                 raise TransportError(
@@ -125,13 +123,6 @@ def fetch_json(
         time.sleep(delay)
 
     raise TransportError(f"Unexpected retry exhaustion when {what}.")
-
-
-def _decode_json(content: bytes) -> Any:
-    """Parse a JSON body, gunzipping it first when it is gzip data."""
-    if content[:2] == _GZIP_MAGIC:
-        content = gzip.decompress(content)
-    return json.loads(content)
 
 
 def _response_detail(response: httpx.Response) -> str:
