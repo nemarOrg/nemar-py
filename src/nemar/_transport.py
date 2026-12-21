@@ -21,8 +21,10 @@ transfer collaboration and users of the public API never see them.
 
 from __future__ import annotations
 
+import gzip
 import json
 import time
+import zlib
 from typing import Any
 
 import httpx
@@ -32,6 +34,8 @@ from nemar._endpoint import DataEndpoint
 from nemar._retry import RetryPolicy, _RetryableError, parse_retry_after
 from nemar.errors import TransportError
 
+_GZIP_MAGIC = b"\x1f\x8b"
+
 
 def fetch_json(
     client: httpx.Client,
@@ -40,6 +44,7 @@ def fetch_json(
     what: str,
     policy: RetryPolicy,
     endpoint: DataEndpoint | None = None,
+    redirect_origins: tuple[DataEndpoint, ...] = (),
 ) -> Any:
     """Fetch ``url`` as JSON, retrying per ``policy``.
 
@@ -57,11 +62,16 @@ def fetch_json(
     * ``json.JSONDecodeError``: reshape immediately into
       ``"Invalid JSON when {what}: {url}"``.
 
+    A body that is itself gzip data (a ``.json.gz`` object served without
+    ``Content-Encoding: gzip``) is decompressed before parsing; a corrupt
+    one is reshaped into ``"Invalid gzip when {what}: {url}"``.
+
     On success the final URL (after any redirects) is validated against
     ``endpoint`` when one is supplied. This is the redirect-origin
     invariant the rest of the client relies on: ``httpx`` with
     ``follow_redirects=True`` would otherwise let a 302 to another host
-    silently bypass the ``data.nemar.org``-only scope.
+    silently bypass the ``data.nemar.org``-only scope. ``redirect_origins``
+    lists extra origins a redirect may land on for this one fetch.
 
     Callers always pass a configured ``policy``; there is no implicit
     default here. The orchestrator builds one from
@@ -81,15 +91,19 @@ def fetch_json(
             if response.is_error:
                 detail = _response_detail(response)
                 raise TransportError(
-                    f"Error when {what}: HTTP {response.status_code} {detail}"
+                    f"Error when {what}: HTTP {response.status_code} {detail}",
+                    status_code=response.status_code,
                 )
             # Validate the final URL after any redirects against the
             # configured data endpoint. ``httpx`` with ``follow_redirects=True``
             # would otherwise let a 302 to another host silently bypass the
             # ``data.nemar.org``-only scope.
-            if endpoint is not None:
-                endpoint.assert_within(str(response.url))
-            return response.json()
+            final_url = str(response.url)
+            if endpoint is not None and not any(
+                origin.contains(final_url) for origin in redirect_origins
+            ):
+                endpoint.assert_within(final_url)
+            return _decode_json(response.content)
         except policy.retryable_exceptions as exc:
             if attempt == last_attempt:
                 raise TransportError(
@@ -97,6 +111,8 @@ def fetch_json(
                 ) from exc
         except json.JSONDecodeError as exc:
             raise TransportError(f"Invalid JSON when {what}: {url}") from exc
+        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            raise TransportError(f"Invalid gzip when {what}: {url}") from exc
         except _RetryableError as exc:
             if attempt == last_attempt:
                 raise TransportError(
@@ -109,6 +125,13 @@ def fetch_json(
         time.sleep(delay)
 
     raise TransportError(f"Unexpected retry exhaustion when {what}.")
+
+
+def _decode_json(content: bytes) -> Any:
+    """Parse a JSON body, gunzipping it first when it is gzip data."""
+    if content[:2] == _GZIP_MAGIC:
+        content = gzip.decompress(content)
+    return json.loads(content)
 
 
 def _response_detail(response: httpx.Response) -> str:

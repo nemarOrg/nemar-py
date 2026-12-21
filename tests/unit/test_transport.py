@@ -11,6 +11,7 @@ integration suite covers the real-server path.
 
 from __future__ import annotations
 
+import gzip
 from unittest import mock
 from unittest.mock import MagicMock
 
@@ -23,6 +24,7 @@ from nemar._transport import (
     _response_detail,
     fetch_json,
 )
+from nemar.errors import TransportError
 
 
 def _one_shot_policy() -> RetryPolicy:
@@ -144,6 +146,85 @@ def test_fetch_json_rejects_off_origin_redirect() -> None:
                 endpoint=endpoint,
             )
 
+
+
+def test_fetch_json_error_carries_status_code() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(413, json={"error": "too many"}, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(TransportError) as excinfo:
+            fetch_json(
+                client,
+                url="https://data.nemar.org/x",
+                what="testing",
+                policy=_one_shot_policy(),
+            )
+    assert excinfo.value.status_code == 413
+
+
+def test_fetch_json_allows_redirect_to_listed_origin() -> None:
+    """``redirect_origins`` widens the post-redirect check for one fetch."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "data.nemar.org":
+            return httpx.Response(
+                302,
+                headers={"location": "https://bucket.example.com/x.json"},
+                request=request,
+            )
+        return httpx.Response(200, json={"ok": True}, request=request)
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
+        result = fetch_json(
+            client,
+            url="https://data.nemar.org/x",
+            what="testing",
+            policy=_one_shot_policy(),
+            endpoint=DataEndpoint.from_url("https://data.nemar.org/"),
+            redirect_origins=(DataEndpoint.from_url("https://bucket.example.com"),),
+        )
+    assert result == {"ok": True}
+
+
+def test_fetch_json_decompresses_raw_gzip_body() -> None:
+    """A ``.json.gz`` body served without Content-Encoding is gunzipped."""
+    body = gzip.compress(b'[{"path": "a"}]')
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_json(
+            client,
+            url="https://data.nemar.org/files.json.gz",
+            what="testing",
+            policy=_one_shot_policy(),
+        )
+    assert result == [{"path": "a"}]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        gzip.compress(b"[1, 2, 3]")[:-12],  # truncated stream
+        b"\x1f\x8b" + b"\x00" * 20,  # gzip magic, garbage header
+    ],
+)
+def test_fetch_json_reports_invalid_gzip(body: bytes) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(TransportError, match="Invalid gzip when testing"):
+            fetch_json(
+                client,
+                url="https://data.nemar.org/files.json.gz",
+                what="testing",
+                policy=_one_shot_policy(),
+            )
 
 def test_fetch_json_reports_invalid_json_with_what_and_url() -> None:
     """A JSON decode error mentions both the ``what`` string and the URL."""

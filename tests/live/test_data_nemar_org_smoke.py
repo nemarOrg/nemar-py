@@ -196,3 +196,16 @@ def test_compact_manifest_downloads_git_and_annex_bytes(tmp_path) -> None:
             assert nemar.download_one(
                 file, tmp_path / file.path, client=raw,
             ) is VerifyResult.OK
+
+
+@pytest.mark.skipif(
+    os.environ.get("NEMAR_LIVE_TEST") != "1",
+    reason=SKIP_REASON,
+)
+def test_fetch_manifest_over_file_limit_uses_files_json_gz() -> None:
+    """nm000281 v1.0.5 has >38,000 files, so manifest.json answers 413."""
+    with nemar.NEMARClient() as client:
+        index = client.fetch_index("nm000281")
+        manifest = client.fetch_manifest(index, index.resolve_version("v1.0.5"))
+    assert len(manifest) > 38_000
+    assert "dataset_description.json" in manifest

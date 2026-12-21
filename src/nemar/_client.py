@@ -19,6 +19,7 @@ mismatch check, the "metadata must be a JSON object" assertion, the
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
@@ -33,7 +34,15 @@ from nemar._models import (
 from nemar._retry import RetryPolicy
 from nemar._transport import fetch_json
 from nemar._version import __version__
-from nemar.errors import DatasetIndexError, ManifestError
+from nemar.errors import DatasetIndexError, ManifestError, TransportError
+from nemar.s3 import NEMAR_S3_HOST
+
+#: HTTP status data.nemar.org answers ``manifest.json`` with when a version
+#: has more files than one response can list (38,000 as of v1.0.5 of
+#: nm000281). The 413 body names ``files.json.gz``, a sibling that lists every
+#: file with the same fields as one gzipped JSON array.
+_TOO_MANY_FILES_STATUS = 413
+_FULL_MANIFEST_NAME = "files.json.gz"
 
 
 class NEMARClient:
@@ -157,16 +166,22 @@ class NEMARClient:
         payload with the configured retry policy, translates the upstream
         "Version not published" sentinel into a human-readable error, and
         parses the result into a :class:`VersionManifest`.
+
+        When the version has too many files for ``manifest.json`` (HTTP 413),
+        the full listing is read from the sibling ``files.json.gz`` instead.
+        data.nemar.org redirects that to a presigned URL on the NEMAR S3
+        bucket, so that one fetch may also land on the S3 origin.
         """
         manifest_url = self._endpoint.url_for(version.manifest_url)
+        what = (
+            f"retrieving NEMAR manifest for {dataset_index.dataset_id} "
+            f"{version.version}"
+        )
         try:
             payload = fetch_json(
                 self._client,
                 url=manifest_url,
-                what=(
-                    f"retrieving NEMAR manifest for {dataset_index.dataset_id} "
-                    f"{version.version}"
-                ),
+                what=what,
                 policy=self._policy,
                 endpoint=self._endpoint,
             )
@@ -178,7 +193,19 @@ class NEMARClient:
                     "public data endpoint yet. This downloader only uses "
                     "data.nemar.org and will not fall back to S3."
                 ) from exc
-            raise
+            if not (
+                isinstance(exc, TransportError)
+                and exc.status_code == _TOO_MANY_FILES_STATUS
+            ):
+                raise
+            payload = fetch_json(
+                self._client,
+                url=urljoin(manifest_url, _FULL_MANIFEST_NAME),
+                what=what,
+                policy=self._policy,
+                endpoint=self._endpoint,
+                redirect_origins=(DataEndpoint.from_url(NEMAR_S3_HOST),),
+            )
         return VersionManifest.parse(
             payload,
             manifest_url=manifest_url,

@@ -12,6 +12,8 @@ already match against.
 
 from __future__ import annotations
 
+import gzip
+import json
 from unittest import mock
 from unittest.mock import MagicMock
 
@@ -21,6 +23,7 @@ import pytest
 from nemar._client import NEMARClient
 from nemar._endpoint import DataEndpoint
 from nemar._models import DatasetIndex, VersionManifest
+from nemar.errors import EndpointError, TransportError
 from tests.fixtures.factories import make_index
 
 
@@ -289,6 +292,136 @@ class TestFetchManifest:
         assert captured_urls == [
             "https://data.nemar.org/nm000132/v1.0.0/manifest.json"
         ]
+
+
+_MANIFEST_URL = "https://data.nemar.org/nm000132/v1.0.0/manifest.json"
+_GZ_URL = "https://data.nemar.org/nm000132/v1.0.0/files.json.gz"
+_S3_GZ_URL = (
+    "https://nemar.s3.us-east-2.amazonaws.com/nm000132/version/"
+    "v1.0.0-files.json.gz?X-Amz-Expires=300&X-Amz-Signature=abc"
+)
+_FILES = [
+    {
+        "path": "dataset_description.json",
+        "url": "https://data.nemar.org/nm000132/v1.0.0/dataset_description.json",
+        "size": 2,
+    },
+    {
+        "path": "sub-001/eeg/sub-001_task-x_eeg.edf",
+        "url": "https://data.nemar.org/nm000132/v1.0.0/sub-001/eeg/sub-001_task-x_eeg.edf",
+        "size": 10,
+    },
+]
+# Shape of the live 413 body (nm000281 v1.0.5, trimmed).
+_TOO_MANY_FILES = {
+    "error": (
+        "This version has more than 38000 files, which is more than "
+        "manifest.json can list in one response."
+    ),
+    "dataset_id": "nm000132",
+    "version": "v1.0.0",
+    "limit": 38000,
+    "full_manifest_url": _GZ_URL,
+}
+
+
+def _gz_response(request: httpx.Request, *, content_encoding: bool) -> httpx.Response:
+    """Serve ``_FILES`` gzipped, as S3 does (Content-Encoding) or as a raw .gz."""
+    body = gzip.compress(json.dumps(_FILES).encode())
+    if content_encoding:
+        headers = {"content-type": "application/json", "content-encoding": "gzip"}
+    else:
+        headers = {"content-type": "application/gzip"}
+    return httpx.Response(200, content=body, headers=headers, request=request)
+
+
+class TestFetchManifestTooManyFiles:
+    """Manifests over the server's per-response file limit come as files.json.gz.
+
+    For versions with more than 38,000 files ``manifest.json`` answers 413 and
+    names ``files.json.gz`` (same fields, one gzipped JSON array), which
+    data.nemar.org serves as a redirect to a presigned NEMAR S3 URL.
+    """
+
+    @pytest.mark.parametrize("content_encoding", [True, False])
+    def test_413_falls_back_to_files_json_gz(self, content_encoding: bool) -> None:
+        captured_urls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            captured_urls.append(url)
+            if url == _MANIFEST_URL:
+                return httpx.Response(413, json=_TOO_MANY_FILES, request=request)
+            if url == _GZ_URL:
+                return httpx.Response(
+                    302, headers={"location": _S3_GZ_URL}, request=request
+                )
+            assert url == _S3_GZ_URL
+            return _gz_response(request, content_encoding=content_encoding)
+
+        with NEMARClient(max_retries=0) as client:
+            client._client = httpx.Client(
+                transport=httpx.MockTransport(handler), follow_redirects=True
+            )
+            index = _make_index_obj()
+            manifest = client.fetch_manifest(index, index.versions[0])
+
+        assert captured_urls == [_MANIFEST_URL, _GZ_URL, _S3_GZ_URL]
+        assert [f.path for f in manifest] == [f["path"] for f in _FILES]
+        assert [f.url for f in manifest] == [f["url"] for f in _FILES]
+        assert manifest.manifest_url == _MANIFEST_URL
+
+    def test_small_manifest_is_unchanged(self) -> None:
+        """Below the limit only manifest.json is requested, parsed as before."""
+        captured_urls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_urls.append(str(request.url))
+            return httpx.Response(200, json=_FILES, request=request)
+
+        with NEMARClient(max_retries=0) as client:
+            client._client = httpx.Client(transport=httpx.MockTransport(handler))
+            index = _make_index_obj()
+            manifest = client.fetch_manifest(index, index.versions[0])
+
+        assert captured_urls == [_MANIFEST_URL]
+        assert [f.path for f in manifest] == [f["path"] for f in _FILES]
+
+    def test_gz_redirect_off_nemar_origins_is_rejected(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url == _MANIFEST_URL:
+                return httpx.Response(413, json=_TOO_MANY_FILES, request=request)
+            if url == _GZ_URL:
+                return httpx.Response(
+                    302,
+                    headers={"location": "https://evil.example.com/files.json.gz"},
+                    request=request,
+                )
+            return _gz_response(request, content_encoding=True)
+
+        with NEMARClient(max_retries=0) as client:
+            client._client = httpx.Client(
+                transport=httpx.MockTransport(handler), follow_redirects=True
+            )
+            index = _make_index_obj()
+            with pytest.raises(EndpointError, match="evil.example.com"):
+                client.fetch_manifest(index, index.versions[0])
+
+    def test_other_http_errors_are_not_retried_as_gz(self) -> None:
+        captured_urls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_urls.append(str(request.url))
+            return httpx.Response(403, json={"error": "nope"}, request=request)
+
+        with NEMARClient(max_retries=0) as client:
+            client._client = httpx.Client(transport=httpx.MockTransport(handler))
+            index = _make_index_obj()
+            with pytest.raises(TransportError, match="HTTP 403"):
+                client.fetch_manifest(index, index.versions[0])
+
+        assert captured_urls == [_MANIFEST_URL]
 
 
 class TestEndpointProperty:

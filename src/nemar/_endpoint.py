@@ -23,6 +23,7 @@ Public surface (kept small on purpose):
 - :meth:`DataEndpoint.assert_within` raises :class:`~nemar.errors.EndpointError`
   when a URL does not share the endpoint's scheme + netloc (used on the JSON
   control plane's post-redirect URL).
+- :meth:`DataEndpoint.contains` is the boolean form of that same-origin test.
 - :meth:`DataEndpoint.url_for` is an :func:`urllib.parse.urljoin` shim
   against the normalized endpoint URL.
 """
@@ -71,14 +72,18 @@ class DataEndpoint:
         The message wording matches ``_models._validate_data_origin`` so the
         existing parser tests keep matching after delegation.
         """
-        parsed = httpx.URL(url)
-        origin = httpx.URL(self.url)
-        if (parsed.scheme, parsed.netloc) != (origin.scheme, origin.netloc):
+        if not self.contains(url):
             raise EndpointError(
                 "Refusing to download a file outside the configured NEMAR "
                 f"data origin: {url}. This downloader is intentionally "
                 f"scoped to {self.url}."
             )
+
+    def contains(self, url: str) -> bool:
+        """Return whether ``url`` shares this endpoint's scheme + netloc."""
+        parsed = httpx.URL(url)
+        origin = httpx.URL(self.url)
+        return (parsed.scheme, parsed.netloc) == (origin.scheme, origin.netloc)
 
     def url_for(self, relative_or_absolute: str) -> str:
         """Resolve ``relative_or_absolute`` against the endpoint URL.
