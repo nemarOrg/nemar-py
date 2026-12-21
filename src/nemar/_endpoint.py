@@ -74,11 +74,7 @@ class DataEndpoint:
         return cls(url=normalized, scheme=parsed.scheme, netloc=parsed.netloc)
 
     def assert_within(self, url: str) -> None:
-        """Raise :class:`EndpointError` if ``url`` is not on this endpoint's origin.
-
-        The message wording matches ``_models._validate_data_origin`` so the
-        existing parser tests keep matching after delegation.
-        """
+        """Raise :class:`EndpointError` if ``url`` is not on this endpoint's origin."""
         if not self.contains(url):
             # Drop the query so presigned credentials never reach a message.
             raise EndpointError(

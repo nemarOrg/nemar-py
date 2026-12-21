@@ -101,6 +101,7 @@ nemar.download(
 ## Behaviour
 
 - Catalog (`index`, `version`, `manifest`) is fetched from `https://data.nemar.org/{dataset}/`. No auth.
+- A version with more than 38,000 files makes `manifest.json` answer HTTP 413; the client then reads the full listing from the sibling `files.json.gz`, which `data.nemar.org` redirects to a presigned URL on `nemar.s3.us-east-2.amazonaws.com`. That S3 hop is trusted only behind the default endpoint: a custom `data_url` mirror must serve `files.json.gz` on its own origin.
 - File bytes use a layered chain: **S3 → (DataLad) → HTTPS**.
   - **S3** is tried first — anonymous public-read against `nemar.s3.us-east-2.amazonaws.com`, content-addressed at `<dataset>/objects/<git-annex-key>` (`eegdash`-style direct fetch).
   - **DataLad** is an optional middle layer, active only when the `[datalad]` extra is installed *and* the dataset index advertises a `datalad_url`. Absent the extra, this layer is skipped (a missing import is caught and falls through).

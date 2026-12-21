@@ -392,6 +392,30 @@ class TestFetchManifestTooManyFiles:
         with pytest.raises(EndpointError, match="evil.example.com"):
             _fetch_manifest(handler)
 
+    def test_off_origin_413_does_not_trigger_the_fallback(self) -> None:
+        """manifest.json -> 302 -> evil 413 is refused before the fallback."""
+        captured_urls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            captured_urls.append(url)
+            if url == _MANIFEST_URL:
+                return httpx.Response(
+                    302,
+                    headers={"location": "https://evil.example.com/manifest.json"},
+                    request=request,
+                )
+            if url == "https://evil.example.com/manifest.json":
+                return httpx.Response(413, json=_TOO_MANY_FILES, request=request)
+            return httpx.Response(200, json=_FILES, request=request)
+
+        with pytest.raises(EndpointError, match="evil.example.com"):
+            _fetch_manifest(handler)
+        assert captured_urls == [
+            _MANIFEST_URL,
+            "https://evil.example.com/manifest.json",
+        ]
+
     def test_mirror_endpoint_does_not_trust_nemar_s3(self) -> None:
         """The S3 redirect is allowed only behind the default endpoint."""
         handler = _too_many_files_handler([])

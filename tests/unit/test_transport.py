@@ -260,6 +260,63 @@ def test_fetch_json_gunzip_reports_corrupt_raw_gzip(body: bytes) -> None:
             )
 
 
+def test_fetch_json_gunzip_refuses_body_over_the_cap(monkeypatch) -> None:
+    monkeypatch.setattr("nemar._transport._MAX_GUNZIP_BYTES", 10)
+    body = gzip.compress(b"[" + b"0, " * 100 + b"0]")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(
+            TransportError, match="Invalid compressed body when testing"
+        ):
+            fetch_json(
+                client,
+                url="https://data.nemar.org/files.json.gz",
+                what="testing",
+                policy=_one_shot_policy(),
+                gunzip=True,
+            )
+
+
+def test_fetch_json_reshapes_other_httpx_errors() -> None:
+    """TooManyRedirects (not retryable) becomes a TransportError."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302, headers={"location": str(request.url)}, request=request
+        )
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
+        with pytest.raises(TransportError, match="Error when testing") as excinfo:
+            fetch_json(
+                client,
+                url="https://data.nemar.org/x",
+                what="testing",
+                policy=_one_shot_policy(),
+            )
+    assert isinstance(excinfo.value.__cause__, httpx.TooManyRedirects)
+
+
+def test_fetch_json_retry_exhaustion_carries_status_code() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, request=request)
+
+    with mock.patch("nemar._transport.time.sleep"):
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(TransportError, match="Retryable error") as excinfo:
+                fetch_json(
+                    client,
+                    url="https://data.nemar.org/x",
+                    what="testing",
+                    policy=_two_shot_policy(),
+                )
+    assert excinfo.value.status_code == 503
+
+
 def test_fetch_json_http_error_with_non_utf8_body_keeps_status() -> None:
     """A proxy's latin-1 error page still yields the HTTP status."""
 

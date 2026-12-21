@@ -46,8 +46,9 @@ class SelectionError(NemarError):
 class TransportError(NemarError):
     """JSON-fetch retry / HTTP / JSON-decode failure during metadata reads.
 
-    ``status_code`` carries the HTTP status when the failure was a
-    non-retryable HTTP error response, and is ``None`` otherwise.
+    ``status_code`` carries the HTTP status when the failure was an HTTP
+    error response (non-retryable, or retryable after the retries ran out),
+    and is ``None`` otherwise.
     """
 
     def __init__(self, *args: object, status_code: int | None = None) -> None:
