@@ -1,43 +1,30 @@
-"""Authenticated NEMAR data-host source & transfer adapter (ADR 0114).
-
-Resolves datasets hosted on authenticated NEMAR data hosts
-(``https://private.nemar.org`` or ``NEMAR_DATA_HOSTS``) into ``DatasetFile``
-entries plus a :class:`~nemar._backend.TransferBackend`, handing selection,
-collision checks, pending partitioning, and hash verification back to
-:mod:`nemar._download`.
-
-Deliberate simplifications:
-- Credentials resolve from ``NEMAR_API_KEY`` or ``nemar auth login``'s
-  ``config.json`` (no extra ``api_key`` kwarg on :func:`nemar.download`).
-- Pre-ADR-0114 unpublished S3-STS drafts on ``api.nemar.org`` are omitted; add
-  an STS :class:`~nemar.s3.S3Backend` path only if pre-publication drafts ever
-  need Python downloads outside ``private.nemar.org``.
-"""
+"""Authenticated NEMAR data-host discovery and transfer (ADR 0114)."""
 
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
-import posixpath
 import re
 import subprocess
 import tempfile
 from collections.abc import Generator, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import urlsplit
 
 import httpx
 
 from nemar._backend import TransferBackend, TransferOptions
+from nemar._constants import MULTIPART_THRESHOLD_BYTES
 from nemar._models import DatasetFile, _hashes_from_annex_key, _validate_relative_path
 from nemar._request import DownloadRequest
 from nemar._retry import RetryPolicy
-from nemar._staging import staged
+from nemar._staging import staged, staging_path
 from nemar._streaming import PythonBackend
-from nemar._verification import VerifyPolicy
-from nemar.errors import EndpointError, TransferError, TransportError
+from nemar._verification import VerifyPolicy, git_blob_sha1
+from nemar.errors import EndpointError, LocalTargetError, TransferError, TransportError
 
 PRODUCTION_DATA_HOST = "https://private.nemar.org"
 DEV_DATA_HOST = "https://private-test.nemar.org"
@@ -94,65 +81,63 @@ class _OriginBearerAuth(httpx.Auth):
         yield request
 
 
-def resolve_credentials() -> tuple[str | None, str]:
-    """Resolve ``(api_key, api_url)`` from env or ``nemar`` CLI ``config.json``."""
-    cfg_key: str | None = None
-    cfg_url: str | None = None
-    cfg_dir = os.environ.get("NEMAR_CONFIG_DIR", "").strip()
-    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    base = Path(cfg_dir) if cfg_dir else (xdg / "nemar")
-    for cfg in (base / "config.json", Path.home() / ".nemar" / "config.json"):
-        if not cfg.is_file():
-            continue
-        try:
-            data = json.loads(cfg.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        accts, active = data.get("accounts"), data.get("activeAccount")
-        acct = (
-            accts.get(active)
-            if isinstance(accts, dict) and isinstance(active, str)
-            else None
-        )
-        src = acct if isinstance(acct, dict) else data
-        k, u = src.get("apiKey") or data.get("api_key"), src.get("apiUrl")
-        cfg_key = k.strip() if isinstance(k, str) and k.strip() else None
-        cfg_url = u.strip() if isinstance(u, str) and u.strip() else None
-        if cfg_key:
-            break
+def _account() -> dict:
+    cfg_dir = os.environ.get("NEMAR_CONFIG_DIR")
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    cfg = (Path(cfg_dir) if cfg_dir else base / "nemar") / "config.json"
+    if not cfg_dir and not cfg.exists():
+        cfg = Path.home() / ".nemar" / "config.json"
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if "accounts" not in data:
+        return data
+    accounts, active = data["accounts"], data.get("activeAccount")
+    if isinstance(accounts, dict) and isinstance(active, str):
+        account = accounts.get(active)
+        if isinstance(account, dict):
+            return account
+    return {}
 
-    env_k = os.environ.get("NEMAR_API_KEY", "").strip()
-    key = env_k or cfg_key
-    if key and any(c in key for c in "\r\n\x00"):
-        raise EndpointError("Invalid control characters in NEMAR API key.")
-    raw_url = (os.environ.get("NEMAR_API_URL") or cfg_url or "").strip().rstrip("/")
-    api_url = (
-        DEFAULT_API_URL if (not raw_url or raw_url in _LEGACY_API_URLS) else raw_url
+
+def resolve_credentials() -> tuple[str | None, str]:
+    """Resolve credentials from the environment or the active CLI account."""
+    account = _account()
+    key = (
+        os.getenv("NEMAR_API_KEY", "").strip()
+        or account.get("apiKey")
+        or account.get("api_key")
     )
-    return key, api_url
+    key = key.strip() if isinstance(key, str) else None
+    if key and not all("!" <= c <= "~" for c in key):
+        raise EndpointError("Invalid characters in NEMAR API key.")
+    url = os.getenv("NEMAR_API_URL") or account.get("apiUrl")
+    url = url.strip().rstrip("/") if isinstance(url, str) else ""
+    return key or None, DEFAULT_API_URL if not url or url in _LEGACY_API_URLS else url
 
 
 def data_host_for_api(api_url: str) -> str | None:
-    """Return the default ADR-0114 data host paired with *api_url*, or ``None``."""
-    p = urlparse(api_url.strip())
-    if p.scheme != "https" or p.username or p.password or p.port:
+    """Return the default data host paired with this API."""
+    origin = _vet_origin(api_url)
+    if not origin or not origin.startswith("https://"):
         return None
-    return _DATA_HOST_BY_API.get((p.hostname or "").lower().rstrip("."))
+    return _DATA_HOST_BY_API.get(origin.removeprefix("https://"))
 
 
 def _vet_origin(raw: str) -> str | None:
     text = raw.strip()
-    if not text or any(c in text for c in "?#@\r\n\x00"):
+    if any(c in "?#@%\\" or not "!" <= c <= "~" for c in text):
         return None
     try:
-        p = urlparse(text)
+        p = urlsplit(text)
         port = p.port
     except ValueError:
         return None
     host = (p.hostname or "").lower().rstrip(".")
-    if not host or p.username or p.password or p.path not in ("", "/"):
+    if not host or port == 0 or p.path not in ("", "/"):
         return None
     if p.scheme != "https" and not (p.scheme == "http" and host in _LOOPBACK_HOSTS):
         return None
@@ -173,37 +158,93 @@ def allowed_data_hosts(api_url: str = DEFAULT_API_URL) -> tuple[str, ...]:
             continue
         origin = _vet_origin(item)
         if origin is None or (
-            not prod_api
-            and (urlparse(origin).hostname or "").lower().rstrip(".")
-            in _PRODUCTION_HOSTS
+            not prod_api and urlsplit(origin).hostname in _PRODUCTION_HOSTS
         ):
-            raise EndpointError(f"Invalid NEMAR_DATA_HOSTS origin: {item!r}")
+            raise EndpointError("Invalid or disallowed NEMAR_DATA_HOSTS origin.")
         if origin not in hosts:
             hosts.append(origin)
     return tuple(hosts)
 
 
+def check_private_target(
+    root: Path, files: Sequence[DatasetFile], selected: Sequence[DatasetFile]
+) -> None:
+    """Check identity and paths before even size-only resume checks."""
+    if (root / ".git").exists():
+        raise LocalTargetError(f"Target directory {root} is a git repository.")
+    # Private descriptions need not have a DOI or version. Compare the Git blob.
+    description = root / "dataset_description.json"
+    if description.exists():
+        oid = next((f.git_sha1 for f in files if f.path == description.name), None)
+        if (
+            description.is_symlink()
+            or not description.is_file()
+            or not oid
+            or git_blob_sha1(description) != oid
+        ):
+            raise LocalTargetError("Local dataset_description.json differs from Git.")
+    for file in selected:
+        dst = root / file.path
+        if dst.resolve() != dst or staging_path(dst).is_symlink():
+            raise LocalTargetError(f"Refusing to traverse symlink at {file.path!r}.")
+
+
+def _git(
+    bare: Path,
+    *args: str,
+    auth: dict[str, str] | None = None,
+    stdin: bytes | None = None,
+    timeout: int = 120,
+) -> bytes:
+    # Isolate every Git command from user config and inherited GIT_DIR overrides.
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": str(bare.parent),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        **(auth or {}),
+    }
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=bare,
+            env=env,
+            input=stdin,
+            capture_output=True,
+            timeout=timeout,
+            check=True,
+        ).stdout
+    except FileNotFoundError as exc:
+        raise TransferError(
+            "Authenticated NEMAR downloads require Git on PATH."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise TransferError(f"Git timed out after {timeout} seconds.") from exc
+    except subprocess.CalledProcessError as exc:
+        raise TransferError(
+            f"Git failed for {bare.name} (exit {exc.returncode})."
+        ) from exc
+
+
 def _read_git_blobs(bare_dir: Path, oids: list[str]) -> dict[str, bytes]:
     if not oids:
         return {}
-    unique = list(dict.fromkeys(oids))
-    proc = subprocess.run(
-        ["git", "-C", str(bare_dir), "cat-file", "--batch"],
-        input=("".join(f"{o}\n" for o in unique)).encode("ascii"),
-        capture_output=True,
-        timeout=120,
-        check=False,
+    unique = dict.fromkeys(oids)
+    raw = _git(
+        bare_dir,
+        "cat-file",
+        "--batch",
+        stdin="".join(f"{o}\n" for o in unique).encode("ascii"),
     )
-    if proc.returncode != 0:
-        raise TransferError("Failed to read git objects from data-host clone.")
-    out: dict[str, bytes] = {}
-    raw, pos = proc.stdout, 0
-    while pos < len(raw):
-        nl = raw.index(b"\n", pos)
-        oid, _kind, size_s = raw[pos:nl].decode("ascii").split()
-        end = nl + 1 + int(size_s)
-        out[oid] = raw[nl + 1 : end]
-        pos = end + 1
+    stream = io.BytesIO(raw)
+    out = {}
+    for oid in unique:
+        header = stream.readline().split()
+        if len(header) != 3 or header[:2] != [oid.encode(), b"blob"]:
+            raise TransferError(f"Missing Git blob {oid}.")
+        out[oid] = stream.read(int(header[2]))
+        if stream.read(1) != b"\n":
+            raise TransferError(f"Incomplete Git blob {oid}.")
     return out
 
 
@@ -223,22 +264,21 @@ class _DataHostBackend:
         verify: VerifyPolicy,
         retry: RetryPolicy,
     ) -> None:
-        root = target_dir.resolve()
-        for f in files:
-            dst = target_dir / f.path
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.is_symlink() or not dst.parent.resolve().is_relative_to(root):
-                raise TransferError(f"Refusing to traverse symlink at {f.path!r}.")
-
-        git_files = [f for f in files if f.git_sha1 is not None]
-        annex_files = [f for f in files if f.git_sha1 is None]
-        blobs = _read_git_blobs(
-            self._bare_dir, [f.git_sha1 for f in git_files if f.git_sha1]
-        )
-        for f in git_files:
-            assert f.git_sha1 is not None
-            with staged(target_dir / f.path) as tmp_p:
-                Path(tmp_p).write_bytes(blobs[f.git_sha1])
+        # Bound batch memory to the larger of one file or the multipart threshold.
+        batch: list[tuple[str, str]] = []
+        size = 0
+        annex_files = []
+        for file in files:
+            if file.git_sha1 is None:
+                annex_files.append(file)
+                continue
+            if size + (file.size or 0) > MULTIPART_THRESHOLD_BYTES:
+                self._write_blobs(batch, target_dir)
+                batch.clear()
+                size = 0
+            batch.append((file.path, file.git_sha1))
+            size += file.size or 0
+        self._write_blobs(batch, target_dir)
         if annex_files:
             self._https.transfer(
                 annex_files,
@@ -248,162 +288,142 @@ class _DataHostBackend:
                 retry=retry,
             )
 
+    def _write_blobs(self, batch: list[tuple[str, str]], target_dir: Path) -> None:
+        blobs = _read_git_blobs(self._bare_dir, [oid for _, oid in batch])
+        for path, oid in batch:
+            with staged(target_dir / path) as tmp:
+                tmp.write_bytes(blobs[oid])
 
-def _bare_clone_and_list(
-    origin: str, key: str, bare: Path, tmp_home: str, request: DownloadRequest
-) -> list[DatasetFile]:
+
+def _clone(origin: str, key: str, bare: Path, request: DownloadRequest) -> None:
     tag = request.requested_tag
+    if tag == "latest":
+        tag = None
     if tag is not None and (".." in tag or not _SAFE_TAG_RE.fullmatch(tag)):
         raise ValueError(f"Invalid version tag {tag!r}.")
 
     basic = base64.b64encode(f"nemar:{key}".encode()).decode("ascii")
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": tmp_home,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CONFIG_COUNT": "4",
-        "GIT_CONFIG_KEY_0": "http.followRedirects",
-        "GIT_CONFIG_VALUE_0": "false",
-        "GIT_CONFIG_KEY_1": "core.hooksPath",
-        "GIT_CONFIG_VALUE_1": "/dev/null",
-        "GIT_CONFIG_KEY_2": "protocol.file.allow",
-        "GIT_CONFIG_VALUE_2": "never",
-        "GIT_CONFIG_KEY_3": f"http.{origin}/.extraHeader",
-        "GIT_CONFIG_VALUE_3": f"Authorization: Basic {basic}",
-    }
-    branch = [f"--branch={tag}"] if tag else []
-    clone = subprocess.run(
-        [
-            "git",
-            "clone",
-            "--bare",
-            "--depth",
-            "1",
-            "--single-branch",
-            "--no-recurse-submodules",
-            *branch,
-            "--",
-            f"{origin}/git/{request.dataset}.git",
-            str(bare),
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
+    _git(
+        bare,
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-c",
+        "protocol.file.allow=never",
+        "clone",
+        "--bare",
+        "--depth=1",
+        *([f"--branch={tag}"] if tag else []),
+        "--",
+        f"{origin}/git/{request.dataset}.git",
+        ".",
+        auth={
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.{origin}/.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+        },
         timeout=300,
-        check=False,
     )
-    if clone.returncode != 0:
-        raise TransferError(
-            f"git clone failed from {origin} (exit {clone.returncode})."
-        )
 
-    ls = subprocess.run(
-        ["git", "-C", str(bare), "ls-tree", "-r", "-l", "-z", "HEAD"],
-        capture_output=True,
-        timeout=60,
-        check=False,
-    )
-    if ls.returncode != 0:
-        raise TransferError("Failed to list files in data-host repository.")
 
-    entries: list[tuple[str, str, int, str]] = []
-    sym_oids: list[str] = []
-    for item in ls.stdout.split(b"\x00"):
+def _list_files(bare: Path, origin: str, dataset: str) -> list[DatasetFile]:
+    tree = _git(bare, "ls-tree", "-rlz", "HEAD", timeout=60)
+    files: list[DatasetFile] = []
+    links: list[tuple[str, str]] = []
+    for item in tree.split(b"\0"):
         if not item:
             continue
-        hdr, _, path_b = item.partition(b"\t")
-        rel = _validate_relative_path(path_b.decode("utf-8", errors="replace"))
-        if "\\" in rel or rel.split("/", 1)[0] in {".git", ".datalad"}:
+        header, _, path = item.partition(b"\t")
+        rel = _validate_relative_path(path.decode("utf-8"))
+        if "\\" in rel or rel.split("/", 1)[0].lower() in {".git", ".datalad"}:
             continue
-        mode, kind, oid, sz = hdr.decode("ascii").split()
-        if kind == "blob" and mode == "120000":
-            sym_oids.append(oid)
-            entries.append((mode, oid, 0, rel))
-        elif kind == "blob" and mode in {"100644", "100755"}:
-            entries.append((mode, oid, int(sz), rel))
+        mode, kind, oid, size = header.decode("ascii").split()
+        if kind != "blob":
+            continue
+        if mode == "120000" and int(size) <= 4096:
+            links.append((rel, oid))
+        elif mode in {"100644", "100755"}:
+            files.append(DatasetFile(rel, f"git://{oid}", int(size), git_sha1=oid))
 
-    sym_map = _read_git_blobs(bare, sym_oids)
-    all_files: list[DatasetFile] = []
-    for mode, oid, sz, rel in entries:
-        if mode == "120000":
-            target = sym_map[oid].decode("utf-8", errors="replace").strip()
-            if ".git/annex/objects/" not in target:
-                continue
-            annex_key = posixpath.basename(target)
-            m = _ANNEX_KEY_RE.fullmatch(annex_key) if len(annex_key) <= 255 else None
-            if m is None:
-                raise TransferError(f"Malformed git-annex key in {rel!r}.")
-            sha256, md5 = (
-                (None, None) if m["chunk"] else _hashes_from_annex_key(annex_key)
+    targets = _read_git_blobs(bare, [oid for _, oid in links])
+    for rel, oid in links:
+        target = targets[oid]
+        if b".git/annex/objects/" not in target:
+            continue
+        key = target.rsplit(b"/", 1)[-1].decode("ascii", errors="replace")
+        match = _ANNEX_KEY_RE.fullmatch(key) if len(key) <= 255 else None
+        if match is None:
+            raise TransferError(f"Malformed git-annex key in {rel!r}.")
+        chunk = match["chunk"]
+        sha256, md5 = (None, None) if chunk else _hashes_from_annex_key(key)
+        files.append(
+            DatasetFile(
+                path=rel,
+                url=f"{origin}/o/{dataset}/{key}",
+                size=None if chunk else int(match["size"]),
+                sha256=sha256,
+                md5=md5,
             )
-            obj_url = (
-                f"{origin}/o/{quote(request.dataset, safe='')}/"
-                f"{quote(annex_key, safe='')}"
-            )
-            all_files.append(
-                DatasetFile(
-                    path=rel,
-                    url=obj_url,
-                    size=None if m["chunk"] else int(m["size"]),
-                    sha256=sha256,
-                    md5=md5,
-                )
-            )
-        else:
-            all_files.append(
-                DatasetFile(path=rel, url=f"git://{oid}", size=sz, git_sha1=oid)
-            )
-    return all_files
+        )
+    return files
 
 
-@contextmanager
-def open_data_host_source(
-    request: DownloadRequest,
-) -> Iterator[tuple[list[DatasetFile], TransferBackend] | None]:
-    """Yield ``(files, backend)`` from the first authorized ADR-0114 data host."""
-    key, api_url = resolve_credentials()
-    hosts = allowed_data_hosts(api_url) if key else ()
-    if not key or not hosts:
-        yield None
-        return
-
-    refused: list[str] = []
-    found_origin: str | None = None
+def _find_host(request: DownloadRequest, key: str, hosts: Sequence[str]) -> str:
+    error = TransportError(
+        f"HTTP 404: {request.dataset} was not found on configured NEMAR data hosts.",
+        status_code=404,
+    )
     with httpx.Client(
         timeout=request.metadata_timeout, follow_redirects=False
     ) as client:
         for origin in hosts:
             try:
                 resp = client.get(
-                    f"{origin}/api/datasets/{quote(request.dataset, safe='')}",
+                    f"{origin}/api/datasets/{request.dataset}",
                     headers={
                         "Authorization": f"Bearer {key}",
                         "Accept": "application/json",
                     },
                 )
-            except httpx.HTTPError:
-                continue
-            if resp.status_code == 401:
-                refused.append(origin)
-            elif resp.status_code == 200:
-                try:
-                    ds = (resp.json() or {}).get("dataset") or {}
-                except ValueError:
+                if resp.status_code == 404:
                     continue
-                if isinstance(ds, dict) and ds.get("id") == request.dataset:
-                    found_origin = origin
-                    break
+                if resp.status_code != 200:
+                    error = TransportError(
+                        f"HTTP {resp.status_code} looking up {request.dataset} "
+                        f"on {origin}.",
+                        status_code=resp.status_code,
+                    )
+                    continue
+                match resp.json():
+                    case {"dataset": {"id": dataset}} if dataset == request.dataset:
+                        return origin
+                error = TransportError(f"Unexpected dataset response from {origin}.")
+            except (httpx.HTTPError, ValueError) as exc:
+                error = TransportError(
+                    f"Lookup failed on {origin} ({type(exc).__name__})."
+                )
+    raise error
 
-    if found_origin is None:
-        if refused:
-            raise TransportError(
-                f"NEMAR API key refused by {', '.join(refused)}.", status_code=401
-            )
-        yield None
-        return
 
+@contextmanager
+def open_data_host_source(
+    request: DownloadRequest,
+) -> Iterator[tuple[list[DatasetFile], TransferBackend]]:
+    """Yield files and a backend while the temporary bare clone exists."""
+    key, api_url = resolve_credentials()
+    if not key:
+        raise TransportError(
+            f"HTTP 404: {request.dataset} unavailable. For private datasets, "
+            "set NEMAR_API_KEY or run nemar auth login.",
+            status_code=404,
+        )
+    origin = _find_host(request, key, allowed_data_hosts(api_url))
     with tempfile.TemporaryDirectory(prefix="nemar_dh_") as tmp:
         bare = Path(tmp) / f"{request.dataset}.git"
-        files = _bare_clone_and_list(found_origin, key, bare, tmp, request)
-        yield files, _DataHostBackend(bare_dir=bare, origin=found_origin, key=key)
+        bare.mkdir()
+        _clone(origin, key, bare, request)
+        yield (
+            _list_files(bare, origin, request.dataset),
+            _DataHostBackend(bare_dir=bare, origin=origin, key=key),
+        )

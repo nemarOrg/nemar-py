@@ -16,8 +16,8 @@ import re
 DEFAULT_DATA_URL = "https://data.nemar.org/"
 #: Regional virtual-hosted host of the public NEMAR bucket (also presign host).
 NEMAR_S3_HOST = "https://nemar.s3.us-east-2.amazonaws.com"
-PUBLIC_DATASET_ID_RE = re.compile(r"^(nm|on)\d{6}$")
-DATASET_ID_RE = re.compile(r"^(?!ds\d{6}$)[a-z]{2,3}\d{6}$")
+DATASET_ID_RE = re.compile(r"(?:nm|on)[0-9]{6}")
+DOWNLOAD_ID_RE = re.compile(r"(?!ds[0-9])[a-z]{2,3}[0-9]{6}")
 
 #: Suffix for the staging file a transfer writes into before it is renamed
 #: into place. Downloading straight to the final path means an interrupted

@@ -104,6 +104,16 @@ def test_unusable_response_keeps_existing_and_partial_bytes(tmp_path, status):
     assert staging_path(target).read_bytes() == CONTENT[:5]
 
 
+def test_https_redirect_rejects_cleartext_before_sending(tmp_path):
+    def handler(request):
+        assert request.url.scheme == "https"
+        return httpx.Response(302, headers={"Location": "http://example.org/file"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(EndpointError, match="downgrade"):
+            download_one(_file(), tmp_path / "data.bin", client=client)
+
+
 def test_redirect_loop_is_bounded(tmp_path):
     seen = []
 

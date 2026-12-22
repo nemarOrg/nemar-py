@@ -136,11 +136,15 @@ class TestNormalization:
         assert req.include_patterns == ("*.tsv", "*.json")
 
     def test_exclude_list_preserved(self) -> None:
-        req = DownloadRequest.from_kwargs(**_minimum_kwargs(exclude=["sourcedata/*"]))
+        req = DownloadRequest.from_kwargs(
+            **_minimum_kwargs(exclude=["sourcedata/*"])
+        )
         assert req.exclude_patterns == ("sourcedata/*",)
 
     def test_bids_query_built_from_filters(self) -> None:
-        req = DownloadRequest.from_kwargs(**_minimum_kwargs(subject="001", task="rest"))
+        req = DownloadRequest.from_kwargs(
+            **_minimum_kwargs(subject="001", task="rest")
+        )
         # Subject normalization strips the optional ``sub-`` prefix.
         assert req.bids_query.entities.get("sub") == ("001",)
         assert req.bids_query.entities.get("task") == ("rest",)
@@ -167,7 +171,7 @@ class TestInvalidInputsRaise:
         req = DownloadRequest.from_kwargs(**_minimum_kwargs(dataset="nm000132"))
         assert req.dataset == "nm000132"
 
-    def test_unknown_prefix_still_rejected(self) -> None:
+    def test_data_host_prefixes(self) -> None:
         """OpenNeuro ``ds*`` and malformed prefixes raise; 2/3-letter IDs pass."""
         with pytest.raises(ValueError, match="dataset must look like"):
             DownloadRequest.from_kwargs(**_minimum_kwargs(dataset="ds000132"))

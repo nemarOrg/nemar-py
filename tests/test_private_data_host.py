@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import base64
+import email
 import hashlib
-import http.server
 import json
 import os
+import re
 import subprocess
-import threading
 from pathlib import Path
+from unittest.mock import patch
 
+import httpx
 import pytest
+from pytest_httpserver import HTTPServer
+from werkzeug.wrappers import Request, Response
 
 import nemar
 from nemar._private import allowed_data_hosts, data_host_for_api, resolve_credentials
@@ -20,7 +24,6 @@ from nemar.errors import (
     LocalTargetError,
     TransferError,
     TransportError,
-    VerificationError,
 )
 
 
@@ -82,6 +85,10 @@ def test_credentials_and_origin_fences(
     cfg_dir = tmp_path / "cfg"
     cfg_dir.mkdir()
     monkeypatch.setenv("NEMAR_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    legacy = tmp_path / ".nemar"
+    legacy.mkdir()
+    (legacy / "config.json").write_text('{"apiKey":"other-account"}')
     assert resolve_credentials() == (None, "https://api.nemar.org")
 
     (cfg_dir / "config.json").write_text(
@@ -130,131 +137,94 @@ def test_credentials_and_origin_fences(
         resolve_credentials()
 
 
+def test_only_missing_public_index_triggers_private_lookup(tmp_path):
+    missing = TransportError("HTTP 404", status_code=404)
+    with (
+        patch("nemar._download.NEMARClient") as client,
+        patch("nemar._private.resolve_credentials", return_value=(None, "")) as auth,
+    ):
+        public = client.return_value.__enter__.return_value
+        public.fetch_manifest.side_effect = missing
+        with pytest.raises(TransportError, match="HTTP 404"):
+            nemar.download(dataset="nm000001", target_dir=tmp_path)
+        public.fetch_index.side_effect = missing
+        with pytest.raises(TransportError, match="HTTP 404"):
+            nemar.download(dataset="nm000001", data_url="https://mirror.example.org")
+        auth.assert_not_called()
+        with pytest.raises(TransportError) as exc:
+            nemar.download(dataset="nm000001", target_dir=tmp_path)
+        assert exc.value.status_code == 404
+        auth.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "response, status",
+    [
+        (httpx.Response(503), 503),
+        (httpx.Response(200, json=["bad"]), None),
+        (httpx.ConnectTimeout("timeout"), None),
+    ],
+)
+def test_lookup_errors_are_not_missing_datasets(
+    monkeypatch, tmp_path, response, status
+):
+    monkeypatch.setenv("NEMAR_API_KEY", "test")
+    monkeypatch.setenv("NEMAR_DATA_HOSTS_ONLY", "1")
+    monkeypatch.setenv("NEMAR_DATA_HOSTS", "https://host.example.org")
+    with patch.object(httpx.Client, "get", side_effect=[response]):
+        with pytest.raises(TransportError) as exc:
+            nemar.download(dataset="np000001", target_dir=tmp_path)
+    assert exc.value.status_code == status
+
+
 def test_smart_http_data_host_download_redirect_auth_strip_and_integrity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, httpserver: HTTPServer
 ) -> None:
     dataset_id = "np000001"
     secret = "nmr_private_secret_0123456789"
     expected_basic = "Basic " + base64.b64encode(f"nemar:{secret}".encode()).decode()
     edf_bytes = b"EDF_SIGNAL_FRAME_" * 64
     git_root, annex_key = _make_smart_http_annex_repo(tmp_path, dataset_id, edf_bytes)
-    git_backend = str(
-        Path(subprocess.check_output(["git", "--exec-path"], text=True).strip())
-        / "git-http-backend"
-    )
 
-    presigned_auth: list[str | None] = []
-    git_auth: list[str] = []
-    corrupt = {"on": False}
-
-    class _Storage(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            presigned_auth.append(self.headers.get("Authorization"))
-            body = (b"BAD!" + edf_bytes[4:]) if corrupt["on"] else edf_bytes
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_a: object) -> None:
-            return
-
-    storage_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Storage)
-    storage_port = storage_srv.server_address[1]
-    threading.Thread(target=storage_srv.serve_forever, daemon=True).start()
-
-    class _DataHost(http.server.BaseHTTPRequestHandler):
-        def _handle_git(self, method: str) -> None:
-            auth = self.headers.get("Authorization", "")
-            if auth != expected_basic:
-                self.send_response(401)
-                self.send_header("WWW-Authenticate", 'Basic realm="nemar"')
-                self.end_headers()
-                return
-            git_auth.append(auth)
-            path_part, _, query = self.path.partition("?")
-            n_body = int(self.headers.get("Content-Length") or 0)
-            req_body = self.rfile.read(n_body) if n_body else b""
-            cgi_env = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    def serve_git(request: Request) -> Response:
+        body = request.get_data()
+        result = subprocess.run(
+            ["git", "http-backend"],
+            input=body,
+            env={
+                "PATH": os.environ.get("PATH", os.defpath),
                 "GIT_PROJECT_ROOT": str(git_root),
                 "GIT_HTTP_EXPORT_ALL": "1",
-                "PATH_INFO": path_part.removeprefix("/git"),
-                "QUERY_STRING": query,
-                "REQUEST_METHOD": method,
-                "CONTENT_TYPE": self.headers.get("Content-Type", ""),
-                "CONTENT_LENGTH": str(len(req_body)),
+                "PATH_INFO": request.path.removeprefix("/git"),
+                "QUERY_STRING": request.query_string.decode(),
+                "REQUEST_METHOD": request.method,
+                "CONTENT_TYPE": request.content_type or "",
+                "CONTENT_LENGTH": str(len(body)),
                 "REMOTE_USER": "nemar",
-            }
-            proc = subprocess.run(
-                [git_backend],
-                input=req_body,
-                env=cgi_env,
-                capture_output=True,
-                check=True,
-            )
-            hdr_blob, _, out_body = proc.stdout.partition(b"\r\n\r\n")
-            if not out_body and b"\n\n" in proc.stdout:
-                hdr_blob, _, out_body = proc.stdout.partition(b"\n\n")
-            status = 200
-            hdrs: list[tuple[str, str]] = []
-            for line in hdr_blob.decode("latin1").splitlines():
-                k, _, v = line.partition(":")
-                if k.lower() == "status":
-                    status = int(v.strip().split()[0])
-                elif k:
-                    hdrs.append((k.strip(), v.strip()))
-            self.send_response(status)
-            for k, v in hdrs:
-                self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(out_body)
+            },
+            capture_output=True,
+            check=True,
+        )
+        headers, _, data = result.stdout.partition(b"\r\n\r\n")
+        return Response(data, headers=email.message_from_bytes(headers).items())
 
-        def do_GET(self) -> None:  # noqa: N802
-            if self.path.startswith("/git/"):
-                self._handle_git("GET")
-                return
-            if self.path == f"/api/datasets/{dataset_id}":
-                if self.headers.get("Authorization") != f"Bearer {secret}":
-                    self.send_response(401)
-                    self.end_headers()
-                    return
-                body = json.dumps({"dataset": {"id": dataset_id}}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if self.path == f"/o/{dataset_id}/{annex_key}":
-                if self.headers.get("Authorization") != f"Bearer {secret}":
-                    self.send_response(401)
-                    self.end_headers()
-                    return
-                self.send_response(302)
-                self.send_header(
-                    "Location", f"http://localhost:{storage_port}/signed/{annex_key}"
-                )
-                self.end_headers()
-                return
-            self.send_response(404)
-            self.end_headers()
-
-        def do_POST(self) -> None:  # noqa: N802
-            if self.path.startswith("/git/"):
-                self._handle_git("POST")
-                return
-            self.send_response(404)
-            self.end_headers()
-
-        def log_message(self, *_a: object) -> None:
-            return
-
-    host_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DataHost)
-    host_port = host_srv.server_address[1]
-    threading.Thread(target=host_srv.serve_forever, daemon=True).start()
-
-    try:
-        origin = f"http://127.0.0.1:{host_port}"
+    httpserver.expect_request(
+        re.compile(r"/git/.*"), headers={"Authorization": expected_basic}
+    ).respond_with_handler(serve_git)
+    bearer = {"Authorization": f"Bearer {secret}"}
+    lookup = f"/api/datasets/{dataset_id}"
+    httpserver.expect_request(lookup, headers=bearer).respond_with_json(
+        {"dataset": {"id": dataset_id}}
+    )
+    httpserver.expect_request(lookup).respond_with_data(status=401)
+    with HTTPServer(host="127.0.0.1") as storage:
+        storage.expect_request("/signed").respond_with_data(edf_bytes)
+        httpserver.expect_request(
+            f"/o/{dataset_id}/{annex_key}", headers=bearer
+        ).respond_with_data(
+            status=302, headers={"Location": storage.url_for("/signed")}
+        )
+        origin = httpserver.url_for("/").rstrip("/")
         monkeypatch.setenv("NEMAR_DATA_HOSTS", origin)
         monkeypatch.setenv("NEMAR_DATA_HOSTS_ONLY", "1")
 
@@ -279,18 +249,21 @@ def test_smart_http_data_host_download_redirect_auth_strip_and_integrity(
         assert edf.is_file() and not edf.is_symlink() and edf.read_bytes() == edf_bytes
         assert not (out / ".git").exists()
         assert not (out / "OUTSIDE_SYMLINK").exists()
-        assert git_auth and all(a == expected_basic for a in git_auth)
-        assert presigned_auth == [None]
+        assert len(storage.log) == 1
+        assert "Authorization" not in storage.log[0][0].headers
 
         # 3. trust_existing=True re-run & metadata-only no_data=True
         nemar.download(dataset=dataset_id, target_dir=out, trust_existing=True)
-        assert len(presigned_auth) == 1
+        assert len(storage.log) == 1
         nodata_out = tmp_path / "nodata"
-        nemar.download(dataset=dataset_id, target_dir=nodata_out, no_data=True)
+        monkeypatch.setattr("nemar._private.MULTIPART_THRESHOLD_BYTES", 32)
+        nemar.download(
+            dataset=dataset_id, target_dir=nodata_out, no_data=True, tag="latest"
+        )
         assert (nodata_out / "dataset_description.json").is_file()
         assert not (nodata_out / "sub-01" / "eeg" / "sub-01_task-rest_eeg.edf").exists()
 
-        # 4. Target .git guard, unsafe tag guard, and corrupted-byte VerificationError
+        # Guard existing targets and reject invalid tags before cloning.
         git_dir = tmp_path / "git_clash"
         (git_dir / ".git").mkdir(parents=True)
         with pytest.raises(LocalTargetError):
@@ -302,13 +275,30 @@ def test_smart_http_data_host_download_redirect_auth_strip_and_integrity(
                 tag="--upload-pack=evil",
             )
 
-        corrupt["on"] = True
-        with pytest.raises((TransferError, VerificationError)):
+        unrelated = tmp_path / "other"
+        unrelated.mkdir()
+        description = unrelated / "dataset_description.json"
+        description.write_text('{"Name":"different study"}')
+        with pytest.raises(LocalTargetError):
+            nemar.download(dataset=dataset_id, target_dir=unrelated)
+        assert description.read_text() == '{"Name":"different study"}'
+
+        outside = tmp_path / "outside"
+        outside.write_text("untouched")
+        description.unlink()
+        (unrelated / "dataset_description.json.part").symlink_to(outside)
+        with pytest.raises(LocalTargetError):
+            nemar.download(dataset=dataset_id, target_dir=unrelated)
+        assert outside.read_text() == "untouched"
+
+        storage.expect_oneshot_request("/signed").respond_with_data(
+            b"BAD!" + edf_bytes[4:]
+        )
+        with pytest.raises(TransferError, match="Checksum mismatch"):
             nemar.download(
                 dataset=dataset_id,
                 target_dir=tmp_path / "corrupt",
                 max_retries=0,
             )
-    finally:
-        host_srv.shutdown()
-        storage_srv.shutdown()
+        assert not (tmp_path / "corrupt" / edf.relative_to(out)).exists()
+        assert not list((tmp_path / "corrupt").rglob("*.part"))

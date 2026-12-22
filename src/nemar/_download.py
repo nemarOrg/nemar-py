@@ -1,23 +1,4 @@
-"""Download NEMAR datasets from ``data.nemar.org``.
-
-The flow is:
-
-download
-  NEMARClient.fetch_index
-  NEMARClient.fetch_metadata
-  NEMARClient.fetch_manifest
-  select_files → raise_if_unmatched_includes (inlined in _run)
-  _check_local_compatibility (inlined in _run)
-  detect_case_collisions (inlined in _run)
-  select_backend → TransferBackend.transfer  (see :mod:`nemar._transfer`)
-
-Metadata-phase fetches go through :class:`nemar._client.NEMARClient`, which
-owns one ``httpx.Client`` (and one TLS session) per ``download()`` call and
-delegates the retry loop + redirect-origin check to
-:func:`nemar._transport.fetch_json`. Bytes-on-the-wire concerns (the
-HTTPS adapter, the per-file retry loop) live in :mod:`nemar._transfer`.
-This module is the orchestrator only.
-"""
+"""Download public and authenticated NEMAR datasets."""
 
 from __future__ import annotations
 
@@ -31,14 +12,14 @@ from tqdm.auto import tqdm
 
 from nemar._backend import TransferBackend
 from nemar._client import NEMARClient
-from nemar._constants import DEFAULT_DATA_URL, PUBLIC_DATASET_ID_RE
+from nemar._constants import DATASET_ID_RE, DEFAULT_DATA_URL
 from nemar._models import (
     DatasetFile,
     DatasetIndex,
     DatasetVersion,
     VersionManifest,
 )
-from nemar._private import open_data_host_source
+from nemar._private import check_private_target, open_data_host_source
 from nemar._request import (
     DownloadRequest,
     _normalize_version_tag,
@@ -91,7 +72,11 @@ def download(
     no_data: bool = False,
     trust_existing: bool = False,
 ) -> None:
-    """Download a public NEMAR dataset through ``data.nemar.org``.
+    """Download a public or authenticated NEMAR dataset.
+
+    Authenticated downloads require Git and either ``NEMAR_API_KEY`` or
+    a saved ``nemar auth login`` account. They use Git for metadata and
+    the Python HTTPS backend for annexed files.
 
     The explicit kwargs preserve IDE / type-checker introspection. The
     body delegates to :meth:`DownloadRequest.from_kwargs` for the
@@ -199,10 +184,7 @@ class _MetadataResult:
 
 
 def _check_local_compatibility(
-    target_path: Path,
-    *,
-    dataset: str,
-    tag: str,
+    target_path: Path, *, dataset: str, tag: str,
 ) -> None:
     """Raise if downloading ``dataset`` ``tag`` into ``target_path`` would clobber data.
 
@@ -245,7 +227,9 @@ def _check_local_compatibility(
     # turn the first key into ``"﻿DatasetDOI"`` and silently fail
     # the DOI check.
     try:
-        payload = json.loads(dataset_description_path.read_text(encoding="utf-8-sig"))
+        payload = json.loads(
+            dataset_description_path.read_text(encoding="utf-8-sig")
+        )
     except json.JSONDecodeError as exc:
         raise LocalTargetError(
             f"Could not parse local {dataset_description_path} as JSON."
@@ -264,7 +248,9 @@ def _check_local_compatibility(
     version = payload.get("Version")
     if version is not None and not isinstance(version, str):
         raise LocalTargetError('Local "Version" must be a string when present.')
-    local_version_tag = _normalize_version_tag(version) if version is not None else None
+    local_version_tag = (
+        _normalize_version_tag(version) if version is not None else None
+    )
 
     expected_doi = _DOI_PREFIX_TEMPLATE.format(dataset=dataset)
     canonical_local_doi = _DOI_PREFIX_TEMPLATE.format(dataset=local_dataset_id)
@@ -292,20 +278,30 @@ def _check_local_compatibility(
         )
 
 
-def _fetch_metadata(request: DownloadRequest) -> _MetadataResult:
+def _fetch_metadata(request: DownloadRequest) -> _MetadataResult | None:
     """Fetch index → resolve version → fetch metadata + manifest.
 
+    Return None for private IDs or a missing index at the default endpoint.
     The ``NEMARClient`` owns the metadata ``httpx.Client`` for the three
     fetches; the transfer phase runs after the context closes so the
     metadata connection pool is released before the (possibly long)
     file transfer begins.
     """
+    if not DATASET_ID_RE.fullmatch(request.dataset):
+        return None
+    tqdm.write(f"Preparing to download {request.dataset} from {request.endpoint.url}")
     with NEMARClient(
         data_url=request.endpoint.url,
         metadata_timeout=request.metadata_timeout,
         max_retries=request.retry.max_attempts - 1,
     ) as client:
-        index = client.fetch_index(request.dataset)
+        try:
+            index = client.fetch_index(request.dataset)
+        except TransportError as exc:
+            # A missing version or a mirror error must never switch sources.
+            if exc.status_code == 404 and request.endpoint.url == DEFAULT_DATA_URL:
+                return None
+            raise
         version = index.resolve_version(request.requested_tag)
         client.fetch_metadata(index)
         manifest = client.fetch_manifest(index, version)
@@ -335,18 +331,19 @@ def _select_files_for_request(
     raise_if_unmatched_includes(result, filenames=[file.path for file in files])
     selected_files = list(result.selected)
     if request.no_data:
-        selected_files = [file for file in selected_files if file.git_sha1 is not None]
+        selected_files = [
+            file for file in selected_files if file.git_sha1 is not None
+        ]
     return selected_files
 
 
 def _transfer_and_verify(
     request: DownloadRequest,
-    selected_files: list[DatasetFile],
+    files: list[DatasetFile],
     *,
-    datalad_url: str | None,
     selected_tag: str,
-    manifest_count: int,
-    backend_override: TransferBackend | None = None,
+    datalad_url: str | None = None,
+    backend: TransferBackend | None = None,
 ) -> None:
     """Guard the target, transfer the pending files, then verify.
 
@@ -366,21 +363,22 @@ def _transfer_and_verify(
     This trades that corrupted-local-file guarantee for a fast idempotent
     re-run, and is strictly opt-in.
     """
-    if backend_override is None:
+    selected_files = _select_files_for_request(request, files)
+    if backend is None:
         _check_local_compatibility(
             request.target_path, dataset=request.dataset, tag=selected_tag
         )
-    elif (request.target_path / ".git").exists():
-        raise LocalTargetError(
-            f"Target directory {request.target_path} is a git repository."
-        )
+    else:
+        check_private_target(request.target_path, files, selected_files)
     if _target_has_files_without_description(request.target_path):
         tqdm.write(
             "Target directory is not empty and has no dataset_description.json. "
             "Continuing so interrupted downloads can resume."
         )
     request.target_path.mkdir(parents=True, exist_ok=True)
-    collisions = detect_case_collisions(selected_files, target_dir=request.target_path)
+    collisions = detect_case_collisions(
+        selected_files, target_dir=request.target_path
+    )
     if collisions:
         examples = "; ".join(f"{a} <-> {b}" for a, b in collisions[:5])
         raise SelectionError(
@@ -392,7 +390,7 @@ def _transfer_and_verify(
 
     tqdm.write(
         "Retrieving "
-        f"{len(selected_files)} of {manifest_count} manifest files "
+        f"{len(selected_files)} of {len(files)} manifest files "
         f"({request.transfer.max_concurrent_downloads} concurrent downloads)."
     )
     pending = partition_pending(
@@ -402,7 +400,7 @@ def _transfer_and_verify(
         pre_transfer=True,
     )
     if pending:
-        backend = backend_override or select_backend(
+        backend = backend or select_backend(
             request.transfer,
             dataset=request.dataset,
             datalad_url=datalad_url,
@@ -447,54 +445,26 @@ def _transfer_and_verify(
     tqdm.write(f"Finished downloading {request.dataset} {selected_tag}.")
 
 
-def _run_private(request: DownloadRequest) -> bool:
-    with open_data_host_source(request) as source:
-        if source is None:
-            return False
-        files, backend = source
-        selected_files = _select_files_for_request(request, files)
+def _run(request: DownloadRequest) -> None:
+    """Resolve one source, then apply the same selection and transfer pipeline."""
+    tqdm.write(f"This is nemar-py {__version__}.")
+    meta = _fetch_metadata(request)
+    if meta is not None:
         _transfer_and_verify(
             request,
-            selected_files,
-            datalad_url=None,
+            list(meta.manifest),
+            selected_tag=meta.selected_tag,
+            datalad_url=meta.datalad_url,
+        )
+        return
+
+    with open_data_host_source(request) as (files, backend):
+        _transfer_and_verify(
+            request,
+            files,
             selected_tag=request.requested_tag or "HEAD",
-            manifest_count=len(files),
-            backend_override=backend,
+            backend=backend,
         )
-        return True
-
-
-def _run(request: DownloadRequest) -> None:
-    """Execute one normalized :class:`DownloadRequest` in three phases.
-
-    1-4. :func:`_fetch_metadata` — index, version, metadata, manifest.
-    5.   :func:`_select_files_for_request` — BIDS selection + ``no_data``.
-    6.   :func:`_transfer_and_verify` — target guards, transfer, verify.
-    """
-    tqdm.write(f"This is nemar-py {__version__}.")
-    if not PUBLIC_DATASET_ID_RE.fullmatch(request.dataset):
-        if _run_private(request):
-            return
-        raise TransportError(
-            f"Dataset {request.dataset} was not found on configured NEMAR data hosts.",
-            status_code=404,
-        )
-    tqdm.write(f"Preparing to download {request.dataset} from {request.endpoint.url}")
-    try:
-        meta = _fetch_metadata(request)
-    except TransportError as exc:
-        if exc.status_code == 404 and _run_private(request):
-            return
-        raise
-    files = list(meta.manifest)
-    selected_files = _select_files_for_request(request, files)
-    _transfer_and_verify(
-        request,
-        selected_files,
-        datalad_url=meta.datalad_url,
-        selected_tag=meta.selected_tag,
-        manifest_count=len(files),
-    )
 
 
 def _target_has_files_without_description(target_dir: Path) -> bool:

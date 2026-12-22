@@ -5,10 +5,8 @@ from __future__ import annotations
 import hashlib
 
 import pytest
-from tqdm.auto import tqdm
 
 import nemar
-from nemar import _streaming
 from nemar._models import DatasetFile
 from tests.fixtures.factories import (
     make_blob,
@@ -83,10 +81,7 @@ def test_legacy_partial_at_the_final_path_is_overwritten(
         size=len(data),
         sha256=hashlib.sha256(data).hexdigest(),
     )
-    with tqdm(total=len(data), desc="test", unit="B") as progress:
-        _streaming._transfer_one_attempt(
-            file, outfile=out, progress=progress, stream_timeout=60.0
-        )
+    nemar.download_one(file, out)
 
     assert out.read_bytes() == data, description
     assert list(tmp_path.rglob("*.part")) == []
