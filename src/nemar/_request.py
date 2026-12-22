@@ -23,7 +23,7 @@ from typing import Any
 
 from nemar._backend import VALID_BACKENDS, TransferOptions
 from nemar._bids import BidsQuery, build_bids_query
-from nemar._constants import DATASET_ID_RE, DEFAULT_DATA_URL
+from nemar._constants import DEFAULT_DATA_URL, DOWNLOAD_ID_RE
 from nemar._endpoint import DataEndpoint
 from nemar._retry import RetryPolicy
 from nemar._verification import VerifyPolicy
@@ -156,9 +156,9 @@ def _validate(
     max_retries: int,
     max_concurrent_downloads: int,
 ) -> None:
-    if not DATASET_ID_RE.fullmatch(dataset):
+    if not DOWNLOAD_ID_RE.fullmatch(dataset):
         raise ValueError(
-            'dataset must look like "nm000132" or "on005505".'
+            'dataset must look like "nm000132", "on005505", or "lab000001".'
         )
     if downloader not in VALID_BACKENDS:
         raise ValueError(

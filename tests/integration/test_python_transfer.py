@@ -147,13 +147,15 @@ def test_progress_does_not_overshoot_when_server_ignores_range(
             return super().update(n)
 
     try:
-        # Call _transfer_one_attempt directly so we control the progress object.
+        # Call the bulk file worker directly so we control the progress object.
         with TrackingProgress(
             total=len(data), desc="test", unit="B", unit_scale=True
         ) as progress:
-            _streaming._transfer_one_attempt(
+            _streaming._transfer_one_with_python(
                 file,
-                outfile=out,
+                target_dir=target,
+                retry=RetryPolicy.default(),
+                verify=VerifyPolicy(),
                 progress=progress,
                 stream_timeout=60.0,
                 client=client,

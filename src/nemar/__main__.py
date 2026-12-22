@@ -266,7 +266,7 @@ def download_cli(
                 "python opts out of every layer and uses HTTPS only. "
                 "s3 fetches from the public NEMAR S3 bucket with no fallback. "
                 "datalad layers DataLad over HTTPS when a datalad_url is "
-                "advertised."
+                "advertised. Private datasets always use Git and Python HTTPS."
             ),
         ),
     ] = "auto",
@@ -371,7 +371,7 @@ def download_cli(
         ),
     ] = DEFAULT_DATA_URL,
 ) -> None:
-    """Download datasets from the public NEMAR data endpoint."""
+    """Download public or authenticated NEMAR datasets."""
     bids_filters = _BidsFilterArgs(
         include=include,
         exclude=exclude,

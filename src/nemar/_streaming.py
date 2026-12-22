@@ -43,7 +43,7 @@ from nemar._verification import (
 )
 from nemar._verification import check as _verify_check
 from nemar._version import __version__
-from nemar.errors import TransferError, VerificationError
+from nemar.errors import EndpointError, TransferError, VerificationError
 
 
 class PythonBackend:
@@ -67,8 +67,14 @@ class PythonBackend:
       instead of the requested 206 for a Range request.
     """
 
-    def __init__(self, *, endpoint: DataEndpoint | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        endpoint: DataEndpoint | None = None,
+        auth: httpx.Auth | None = None,
+    ) -> None:
         self.endpoint = endpoint
+        self.auth = auth
 
     def transfer(
         self,
@@ -108,6 +114,7 @@ class PythonBackend:
             },
             limits=limits,
             verify=True,
+            auth=self.auth,
         ) as client:
             with tqdm(
                 total=total,
@@ -147,20 +154,11 @@ def _transfer_one_with_python(
 ) -> None:
     """Drive one file to disk inside the bulk Python transfer.
 
-    Thin wrapper around :func:`_stream_with_retries` for the bulk path.
-    The bulk caller wants a raise on verify failure (so the
-    ``ThreadPoolExecutor`` future fails and the error aggregator can
-    report it); the shared streaming helper returns the
-    :class:`VerifyResult`, so we translate here.
-
-    Both ``retry`` and ``verify`` are full policy objects, threaded
-    through unchanged so that any non-default knob (custom
-    ``base_backoff``, ``retryable_status``, ``error_sentinel_max_bytes``,
-    …) the caller put on the policy is honored end-to-end.
+    Verify staged bytes before replacing any existing destination.
     """
     outfile = target_dir / file.path
     outfile.parent.mkdir(parents=True, exist_ok=True)
-    result = _stream_with_retries(
+    _stream_with_retries(
         file,
         outfile=outfile,
         client=client,
@@ -169,9 +167,8 @@ def _transfer_one_with_python(
         stream_timeout=stream_timeout,
         progress=progress,
         endpoint=endpoint,
+        raise_on_mismatch=True,
     )
-    if result is not VerifyResult.OK:
-        raise VerificationError(_describe_failure(file, outfile, result))
 
 
 def download_one(
@@ -293,6 +290,7 @@ def _stream_with_retries(
     stream_timeout: float,
     progress: tqdm,
     endpoint: DataEndpoint | None = None,
+    raise_on_mismatch: bool = False,
 ) -> VerifyResult:
     """Run one file's stream/retry/verify loop and return the verify outcome.
 
@@ -306,7 +304,7 @@ def _stream_with_retries(
     force_fresh = False
     for attempt in range(retry.max_attempts):
         try:
-            _transfer_one_attempt(
+            staging = _transfer_one_attempt(
                 file,
                 outfile=outfile,
                 progress=progress,
@@ -316,7 +314,15 @@ def _stream_with_retries(
                 client=client,
                 endpoint=endpoint,
             )
-            return _verify_check(file, outfile, verify)
+            result = _verify_check(file, staging, verify)
+            # download_one retains mismatched bytes for inspection. Bulk
+            # transfers must leave the previous file untouched on failure.
+            if raise_on_mismatch and result is not VerifyResult.OK:
+                message = _describe_failure(file, staging, result)
+                staging.unlink(missing_ok=True)
+                raise VerificationError(message)
+            commit(staging, outfile)
+            return result
         except retry.retryable_exceptions as exc:
             if attempt == last_attempt:
                 raise TransferError(f"Failed to download {file.path}: {exc}") from exc
@@ -376,7 +382,8 @@ def _file_response(
                 original = httpx.URL(file.url)
                 auth = client.auth
                 if (request.url.scheme, request.url.netloc) != (
-                    original.scheme, original.netloc
+                    original.scheme,
+                    original.netloc,
                 ):
                     request.headers.pop("authorization", None)
                     request.headers.pop("cookie", None)
@@ -391,8 +398,11 @@ def _file_response(
             if redirects > client.max_redirects:
                 raise TransferError(f"Too many redirects while downloading {file.path}")
             next_request = response.next_request
+            if request.url.scheme == "https" and next_request.url.scheme != "https":
+                raise EndpointError("Refusing HTTPS-to-HTTP downgrade redirect.")
             if (next_request.url.scheme, next_request.url.netloc) != (
-                request.url.scheme, request.url.netloc
+                request.url.scheme,
+                request.url.netloc,
             ):
                 auth = None
             request = next_request
@@ -408,8 +418,8 @@ def _transfer_one_attempt(
     force_fresh: bool = False,
     client: httpx.Client | None = None,
     endpoint: DataEndpoint | None = None,
-) -> None:
-    """One HTTP attempt for one file.
+) -> Path:
+    """Stream one HTTP attempt to the staging file and return its path.
 
     Handles Range/206 resume, the 200-instead-of-206 progress
     overshoot correction (some servers ignore Range), the 416
@@ -464,8 +474,11 @@ def _transfer_one_attempt(
         staging.unlink()
 
     with _file_response(
-        file, client=client, headers=request_headers,
-        stream_timeout=stream_timeout, endpoint=endpoint,
+        file,
+        client=client,
+        headers=request_headers,
+        stream_timeout=stream_timeout,
+        endpoint=endpoint,
     ) as response:
         # A 416 against a Range request means the server's view of
         # the object has changed (object shorter than ``local_size``, or
@@ -501,4 +514,4 @@ def _transfer_one_attempt(
                 previous = current
     # Only once the body is fully drained. A failure above leaves the .part in
     # place for the next attempt's Range request.
-    commit(staging, outfile)
+    return staging

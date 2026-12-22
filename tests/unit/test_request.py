@@ -171,10 +171,14 @@ class TestInvalidInputsRaise:
         req = DownloadRequest.from_kwargs(**_minimum_kwargs(dataset="nm000132"))
         assert req.dataset == "nm000132"
 
-    def test_unknown_prefix_still_rejected(self) -> None:
-        """Only ``nm*`` and ``on*`` are advertised by NEMAR; other prefixes raise."""
+    def test_data_host_prefixes(self) -> None:
+        """OpenNeuro ``ds*`` and malformed prefixes raise; 2/3-letter IDs pass."""
         with pytest.raises(ValueError, match="dataset must look like"):
-            DownloadRequest.from_kwargs(**_minimum_kwargs(dataset="zz000132"))
+            DownloadRequest.from_kwargs(**_minimum_kwargs(dataset="ds000132"))
+        with pytest.raises(ValueError, match="dataset must look like"):
+            DownloadRequest.from_kwargs(**_minimum_kwargs(dataset="abcd000132"))
+        req = DownloadRequest.from_kwargs(**_minimum_kwargs(dataset="lab000132"))
+        assert req.dataset == "lab000132"
 
     def test_negative_retries_raises(self) -> None:
         with pytest.raises(ValueError, match="max_retries must be non-negative"):

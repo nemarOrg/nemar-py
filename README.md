@@ -1,6 +1,6 @@
 # nemar-py
 
-Python + CLI client for downloading public **NEMAR** datasets (BIDS / EEG / MEG / iEEG) from `data.nemar.org`.
+Python and command-line client for public and authenticated **NEMAR** datasets (BIDS, EEG, MEG and iEEG).
 
 ## Install
 
@@ -25,6 +25,34 @@ nemar-py download nm000132 -o data/nm000132
 import nemar
 nemar.download(dataset="nm000132", target_dir="data/nm000132")
 ```
+
+## Authenticated downloads
+
+Install Git 2.31 or newer and set `NEMAR_API_KEY` in your environment, or
+use the active account saved by `nemar auth login`. Replace `lab000001`
+with a dataset ID you can access.
+
+```shell
+nemar-py download lab000001 --no-data -o data/lab000001
+```
+
+```python
+nemar.download(dataset="lab000001", target_dir="data/lab000001")
+```
+
+For `nm` and `on` IDs, the client checks the public index first. Only a
+404 from the default index triggers an authenticated lookup. Other supported
+IDs go directly to the configured data hosts. Private downloads use a temporary
+bare Git clone and Python HTTPS regardless of `--downloader`. They require
+neither git-annex nor the NEMAR CLI. Omit `--tag` to use the default branch.
+Use a separate output directory for each study and version.
+
+The default authenticated host is `https://private.nemar.org`.
+`NEMAR_API_URL` selects the matching environment. Only add trusted HTTPS
+origins to `NEMAR_DATA_HOSTS` (comma-separated) because each can receive your
+API key. Set `NEMAR_DATA_HOSTS_ONLY=1` to omit the default host.
+The `versions` command lists public releases only. Unpublished drafts stored
+solely on the legacy API are unsupported.
 
 ## CLI
 
