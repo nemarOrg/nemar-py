@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -10,7 +11,7 @@ from urllib.parse import quote, urljoin
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from nemar._constants import DATASET_ID_RE
+from nemar._constants import DATASET_ID_RE, normalize_version_tag
 from nemar._endpoint import DataEndpoint
 from nemar.errors import DatasetIndexError, ManifestError
 
@@ -150,13 +151,14 @@ class VersionManifest:
             version = _validate_relative_path(payload["version"]).strip()
             if not version or version in (".", "..") or "/" in version:
                 raise ManifestError("Invalid compact-manifest version.")
-            if version[0].isdigit():
-                version = f"v{version}"
+            version = normalize_version_tag(version)
             version_root = endpoint.url_for(f"{dataset}/{quote(version, safe='')}/")
         entries = list(_iter_manifest_entries(payload))
         files = tuple(
             _entry_to_file(
-                entry, manifest_url=manifest_url, endpoint=endpoint,
+                entry,
+                manifest_url=manifest_url,
+                endpoint=endpoint,
                 version_root=version_root,
             )
             for entry in entries
@@ -210,21 +212,30 @@ def _iter_manifest_entries(payload: Any) -> Iterable[Any]:
     if isinstance(payload, list):
         yield from payload
         return
-
     if not isinstance(payload, Mapping):
         raise ManifestError("The NEMAR manifest must be a JSON object or array.")
 
+    mapping: Mapping[str, Any] | None = None
     for key in ("files", "entries", "manifest", "objects"):
         value = payload.get(key)
         if isinstance(value, list):
             yield from value
             return
         if isinstance(value, Mapping):
-            yield from _mapping_entries(value)
-            return
-
-    if payload and all(isinstance(key, str) for key in payload):
-        yield from _mapping_entries(payload)
+            mapping = value
+            break
+    if mapping is None and payload and all(isinstance(k, str) for k in payload):
+        mapping = payload
+    if mapping is not None:
+        for path, meta in mapping.items():
+            if isinstance(meta, Mapping):
+                entry = dict(meta)
+                entry.setdefault("path", path)
+                yield entry
+            elif isinstance(meta, str):
+                yield {"path": path, "url": meta}
+            else:
+                yield {"path": path}
         return
 
     raise ManifestError(
@@ -233,20 +244,11 @@ def _iter_manifest_entries(payload: Any) -> Iterable[Any]:
     )
 
 
-def _mapping_entries(value: Mapping[str, Any]) -> Iterable[Any]:
-    for path, metadata in value.items():
-        if isinstance(metadata, Mapping):
-            entry = dict(metadata)
-            entry.setdefault("path", path)
-            yield entry
-        elif isinstance(metadata, str):
-            yield {"path": path, "url": metadata}
-        else:
-            yield {"path": path}
-
-
 def _entry_to_file(
-    entry: Any, *, manifest_url: str, endpoint: DataEndpoint,
+    entry: Any,
+    *,
+    manifest_url: str,
+    endpoint: DataEndpoint,
     version_root: str | None = None,
 ) -> DatasetFile:
     """Coerce one manifest entry into a :class:`DatasetFile`.
@@ -295,7 +297,15 @@ def _entry_to_file(
         raw_bytes_url = _first_value(entry, "bytes_url")
         if raw_url is None and isinstance(entry.get("urls"), list) and entry["urls"]:
             raw_url = entry["urls"][0]
-        size = _coerce_size(_first_value(entry, "size", "bytes", "size_bytes"))
+        raw_size = _first_value(entry, "size", "bytes", "size_bytes")
+        if raw_size in (None, ""):
+            size = None
+        elif isinstance(raw_size, int):
+            size = raw_size
+        elif isinstance(raw_size, str) and raw_size.isdigit():
+            size = int(raw_size)
+        else:
+            raise ManifestError(f"Manifest file size is not an integer: {raw_size!r}")
         # Production schema: algorithm tag + opaque checksum field. We
         # check this first so a manifest that uses both shapes (unlikely
         # but possible during transition) prefers the explicit
@@ -333,20 +343,25 @@ def _entry_to_file(
                 entry.get("checksum")
             )
         if sha256 is None and md5 is None and git_sha1 is None:
-            sha256, md5 = _hashes_from_annex_key(
-                _first_value(entry, "key", "annex_key")
-            )
+            parsed_annex = parse_annex_key(_first_value(entry, "key", "annex_key"))
+            if parsed_annex is not None:
+                _, sha256, md5 = parsed_annex
     else:
         raise ManifestError(f"Unsupported manifest entry type: {type(entry).__name__}")
 
     path = _validate_relative_path(raw_path)
     if raw_url is None and version_root is not None:
         raw_url = raw_bytes_url = urljoin(version_root, quote(path, safe="/"))
-    url = _resolve_file_url(raw_url, path=path, manifest_url=manifest_url)
-    bytes_url = (
-        _resolve_file_url(raw_bytes_url, path=path, manifest_url=manifest_url)
-        if raw_bytes_url is not None else None
-    )
+
+    def _resolve_url(val: Any) -> str:
+        if val is None:
+            return urljoin(manifest_url.rsplit("/", 1)[0] + "/", path)
+        if not isinstance(val, str) or not val:
+            raise ManifestError(f"Manifest URL for {path} is not a non-empty string.")
+        return urljoin(manifest_url, val)
+
+    url = _resolve_url(raw_url)
+    bytes_url = _resolve_url(raw_bytes_url) if raw_bytes_url is not None else None
     # Per-file origin scoping was removed once we confirmed the real
     # NEMAR manifest advertises ``raw.githubusercontent.com`` and S3
     # URLs alongside ``data.nemar.org``. The trust model is now: the
@@ -386,9 +401,7 @@ def _validate_relative_path(raw_path: Any) -> str:
     # so the parser rejects the input rather than relying on incidental
     # ``..`` detection.
     if any(ord(c) < 0x20 or c == "\x7f" for c in raw_path):
-        raise ManifestError(
-            f"Manifest path contains control characters: {raw_path!r}"
-        )
+        raise ManifestError(f"Manifest path contains control characters: {raw_path!r}")
 
     path = PurePosixPath(raw_path)
     if path.is_absolute() or ".." in path.parts:
@@ -396,23 +409,31 @@ def _validate_relative_path(raw_path: Any) -> str:
     return path.as_posix()
 
 
-def _resolve_file_url(raw_url: Any, *, path: str, manifest_url: str) -> str:
-    if raw_url is None:
-        version_root = manifest_url.rsplit("/", 1)[0] + "/"
-        return urljoin(version_root, path)
-    if not isinstance(raw_url, str) or not raw_url:
-        raise ManifestError(f"Manifest URL for {path} is not a non-empty string.")
-    return urljoin(manifest_url, raw_url)
+_ANNEX_KEY_RE = re.compile(
+    r"^(?P<backend>[A-Z0-9][A-Z0-9_]*)-s(?P<size>\d{1,16})"
+    r"(?:-S(?P<chunk>\d{1,16})-C\d{1,16})?--(?P<rest>[A-Za-z0-9._-]+)$"
+)
 
 
-def _coerce_size(value: Any) -> int | None:
-    if value in (None, ""):
+def parse_annex_key(
+    value: Any,
+) -> tuple[int | None, str | None, str | None] | None:
+    """Parse a git-annex key into ``(size, sha256, md5)``, or ``None`` if invalid."""
+    if not isinstance(value, str) or len(value) > 255:
         return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.isdigit():
-        return int(value)
-    raise ManifestError(f"Manifest file size is not an integer: {value!r}")
+    m = _ANNEX_KEY_RE.fullmatch(value)
+    if m is None:
+        return None
+    if m["chunk"] is not None:
+        return None, None, None
+    size = int(m["size"])
+    digest = _coerce_hash(m["rest"].split(".", 1)[0])
+    backend = m["backend"]
+    if digest and backend.startswith("SHA256"):
+        return size, digest, None
+    if digest and backend.startswith("MD5"):
+        return size, None, digest
+    return size, None, None
 
 
 def _coerce_hash(value: Any) -> str | None:
@@ -467,26 +488,3 @@ def _hashes_from_combined_checksum(
     if algo in ("git", "sha1"):
         return None, None, coerced
     raise ManifestError(f"Unsupported checksum algorithm in {value!r}.")
-
-
-def _hashes_from_annex_key(value: Any) -> tuple[str | None, str | None]:
-    """Recover ``(sha256, md5)`` from a git-annex content key.
-
-    Annex extension-backend keys look like
-    ``SHA256E-s<size>--<hex>.<ext>`` / ``MD5E-s<size>--<hex>.<ext>``: the
-    backend prefix names the algorithm and the hex between ``--`` and the
-    extension is the digest. Returns ``(None, None)`` for non-E backends
-    or a malformed key — the caller then keeps size-only verification.
-    """
-    if not isinstance(value, str) or "--" not in value:
-        return None, None
-    backend = value.split("-", 1)[0].upper()
-    key_data = value.split("--", 1)[1]
-    coerced = _coerce_hash(key_data.split(".", 1)[0])
-    if coerced is None:
-        return None, None
-    if backend.startswith("SHA256"):
-        return coerced, None
-    if backend.startswith("MD5"):
-        return None, coerced
-    return None, None

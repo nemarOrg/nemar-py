@@ -23,7 +23,11 @@ from typing import Any
 
 from nemar._backend import VALID_BACKENDS, TransferOptions
 from nemar._bids import BidsQuery, build_bids_query
-from nemar._constants import DEFAULT_DATA_URL, DOWNLOAD_ID_RE
+from nemar._constants import (
+    DEFAULT_DATA_URL,
+    DOWNLOAD_ID_RE,
+    normalize_version_tag,
+)
 from nemar._endpoint import DataEndpoint
 from nemar._retry import RetryPolicy
 from nemar._verification import VerifyPolicy
@@ -98,17 +102,25 @@ class DownloadRequest:
         that ``download()`` previously did in its first 45 lines lives
         here so the orchestrator stays algorithmic.
         """
-        _validate(
-            dataset=dataset,
-            downloader=downloader,
-            max_retries=max_retries,
-            max_concurrent_downloads=max_concurrent_downloads,
-        )
+        if not DOWNLOAD_ID_RE.fullmatch(dataset):
+            raise ValueError(
+                'dataset must look like "nm000132", "on005505", or "lab000001".'
+            )
+        if downloader not in VALID_BACKENDS:
+            raise ValueError(
+                'downloader must be one of "auto", "python", "datalad", or "s3".'
+            )
+        if max_retries < 0:
+            raise ValueError("max_retries must be non-negative.")
+        if max_concurrent_downloads < 1:
+            raise ValueError("max_concurrent_downloads must be at least 1.")
         endpoint = DataEndpoint.from_url(data_url)
-        requested_tag = _normalize_version_tag(tag) if tag is not None else None
-        target_path = Path(
-            dataset if target_dir is None else target_dir
-        ).expanduser().resolve()
+        requested_tag = (
+            normalize_version_tag(tag, name="tag") if tag is not None else None
+        )
+        target_path = (
+            Path(dataset if target_dir is None else target_dir).expanduser().resolve()
+        )
         include_patterns = _normalize_patterns(include)
         exclude_patterns = _normalize_patterns(exclude)
         bids_query = build_bids_query(
@@ -147,36 +159,6 @@ class DownloadRequest:
             no_data=no_data,
             trust_existing=trust_existing,
         )
-
-
-def _validate(
-    *,
-    dataset: str,
-    downloader: str,
-    max_retries: int,
-    max_concurrent_downloads: int,
-) -> None:
-    if not DOWNLOAD_ID_RE.fullmatch(dataset):
-        raise ValueError(
-            'dataset must look like "nm000132", "on005505", or "lab000001".'
-        )
-    if downloader not in VALID_BACKENDS:
-        raise ValueError(
-            'downloader must be one of "auto", "python", "datalad", or "s3".'
-        )
-    if max_retries < 0:
-        raise ValueError("max_retries must be non-negative.")
-    if max_concurrent_downloads < 1:
-        raise ValueError("max_concurrent_downloads must be at least 1.")
-
-
-def _normalize_version_tag(tag: str) -> str:
-    tag = tag.strip()
-    if not tag:
-        raise ValueError("tag must not be empty.")
-    if tag[0].isdigit():
-        return f"v{tag}"
-    return tag
 
 
 def _normalize_patterns(patterns: Iterable[str] | None) -> tuple[str, ...]:

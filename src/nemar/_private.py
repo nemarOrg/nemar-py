@@ -9,21 +9,17 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Generator, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
 
-from nemar._backend import TransferBackend, TransferOptions
 from nemar._constants import MULTIPART_THRESHOLD_BYTES
-from nemar._models import DatasetFile, _hashes_from_annex_key, _validate_relative_path
+from nemar._models import DatasetFile, _validate_relative_path, parse_annex_key
 from nemar._request import DownloadRequest
-from nemar._retry import RetryPolicy
 from nemar._staging import staged, staging_path
 from nemar._streaming import PythonBackend
-from nemar._verification import VerifyPolicy, git_blob_sha1
+from nemar._verification import git_blob_sha1, partition_pending
 from nemar.errors import EndpointError, LocalTargetError, TransferError, TransportError
 
 PRODUCTION_DATA_HOST = "https://private.nemar.org"
@@ -57,28 +53,6 @@ _LEGACY_API_URLS = frozenset(
 )
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
-_ANNEX_KEY_RE = re.compile(
-    r"^[A-Z0-9][A-Z0-9_]*-s(?P<size>\d{1,16})"
-    r"(?:-S(?P<chunk>\d{1,16})-C\d{1,16})?--[A-Za-z0-9._-]+$"
-)
-
-
-class _OriginBearerAuth(httpx.Auth):
-    """Attach ``Bearer`` auth strictly to *origin*; drop it on any redirect host."""
-
-    def __init__(self, origin: str, token: str) -> None:
-        u = httpx.URL(origin)
-        self._origin = (u.scheme, u.netloc)
-        self._value = f"Bearer {token}"
-
-    def auth_flow(
-        self, request: httpx.Request
-    ) -> Generator[httpx.Request, httpx.Response, None]:
-        if (request.url.scheme, request.url.netloc) == self._origin:
-            request.headers["Authorization"] = self._value
-        else:
-            request.headers.pop("Authorization", None)
-        yield request
 
 
 def _account() -> dict:
@@ -119,32 +93,29 @@ def resolve_credentials() -> tuple[str | None, str]:
     return key or None, DEFAULT_API_URL if not url or url in _LEGACY_API_URLS else url
 
 
-def data_host_for_api(api_url: str) -> str | None:
-    """Return the default data host paired with this API."""
-    origin = _vet_origin(api_url)
-    if not origin or not origin.startswith("https://"):
-        return None
-    return _DATA_HOST_BY_API.get(origin.removeprefix("https://"))
-
-
-def _vet_origin(raw: str) -> str | None:
+def _vet_origin(raw: str) -> tuple[str, str] | None:
     text = raw.strip()
-    if any(c in "?#@%\\" or not "!" <= c <= "~" for c in text):
+    if not text or any(c in "?#@%\\" or not "!" <= c <= "~" for c in text):
         return None
     try:
-        p = urlsplit(text)
-        port = p.port
-    except ValueError:
+        u = httpx.URL(text)
+    except httpx.InvalidURL:
         return None
-    host = (p.hostname or "").lower().rstrip(".")
-    if not host or port == 0 or p.path not in ("", "/"):
+    host = u.host.rstrip(".")
+    if not host or u.userinfo or u.port == 0 or u.path not in ("", "/"):
         return None
-    if p.scheme != "https" and not (p.scheme == "http" and host in _LOOPBACK_HOSTS):
+    if u.scheme != "https" and not (u.scheme == "http" and host in _LOOPBACK_HOSTS):
         return None
-    host_fmt = f"[{host}]" if ":" in host else host
-    default_port = 443 if p.scheme == "https" else 80
-    suffix = f":{port}" if port and port != default_port else ""
-    return f"{p.scheme}://{host_fmt}{suffix}"
+    netloc = u.netloc.decode("ascii").lower().removesuffix(".")
+    return f"{u.scheme}://{netloc}", host
+
+
+def data_host_for_api(api_url: str) -> str | None:
+    """Return the default data host paired with this API."""
+    vetted = _vet_origin(api_url)
+    if vetted is None or not vetted[0].startswith("https://"):
+        return None
+    return _DATA_HOST_BY_API.get(vetted[0].removeprefix("https://"))
 
 
 def allowed_data_hosts(api_url: str = DEFAULT_API_URL) -> tuple[str, ...]:
@@ -156,13 +127,11 @@ def allowed_data_hosts(api_url: str = DEFAULT_API_URL) -> tuple[str, ...]:
     for item in os.environ.get("NEMAR_DATA_HOSTS", "").split(","):
         if not item.strip():
             continue
-        origin = _vet_origin(item)
-        if origin is None or (
-            not prod_api and urlsplit(origin).hostname in _PRODUCTION_HOSTS
-        ):
+        vetted = _vet_origin(item)
+        if vetted is None or (not prod_api and vetted[1] in _PRODUCTION_HOSTS):
             raise EndpointError("Invalid or disallowed NEMAR_DATA_HOSTS origin.")
-        if origin not in hosts:
-            hosts.append(origin)
+        if vetted[0] not in hosts:
+            hosts.append(vetted[0])
     return tuple(hosts)
 
 
@@ -196,7 +165,6 @@ def _git(
     stdin: bytes | None = None,
     timeout: int = 120,
 ) -> bytes:
-    # Isolate every Git command from user config and inherited GIT_DIR overrides.
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(bare.parent),
@@ -248,85 +216,6 @@ def _read_git_blobs(bare_dir: Path, oids: list[str]) -> dict[str, bytes]:
     return out
 
 
-class _DataHostBackend:
-    """``TransferBackend`` reading git blobs locally and annex objects via HTTPS."""
-
-    def __init__(self, *, bare_dir: Path, origin: str, key: str) -> None:
-        self._bare_dir = bare_dir
-        self._https = PythonBackend(auth=_OriginBearerAuth(origin, key))
-
-    def transfer(
-        self,
-        files: Sequence[DatasetFile],
-        *,
-        target_dir: Path,
-        options: TransferOptions,
-        verify: VerifyPolicy,
-        retry: RetryPolicy,
-    ) -> None:
-        # Bound batch memory to the larger of one file or the multipart threshold.
-        batch: list[tuple[str, str]] = []
-        size = 0
-        annex_files = []
-        for file in files:
-            if file.git_sha1 is None:
-                annex_files.append(file)
-                continue
-            if size + (file.size or 0) > MULTIPART_THRESHOLD_BYTES:
-                self._write_blobs(batch, target_dir)
-                batch.clear()
-                size = 0
-            batch.append((file.path, file.git_sha1))
-            size += file.size or 0
-        self._write_blobs(batch, target_dir)
-        if annex_files:
-            self._https.transfer(
-                annex_files,
-                target_dir=target_dir,
-                options=options,
-                verify=verify,
-                retry=retry,
-            )
-
-    def _write_blobs(self, batch: list[tuple[str, str]], target_dir: Path) -> None:
-        blobs = _read_git_blobs(self._bare_dir, [oid for _, oid in batch])
-        for path, oid in batch:
-            with staged(target_dir / path) as tmp:
-                tmp.write_bytes(blobs[oid])
-
-
-def _clone(origin: str, key: str, bare: Path, request: DownloadRequest) -> None:
-    tag = request.requested_tag
-    if tag == "latest":
-        tag = None
-    if tag is not None and (".." in tag or not _SAFE_TAG_RE.fullmatch(tag)):
-        raise ValueError(f"Invalid version tag {tag!r}.")
-
-    basic = base64.b64encode(f"nemar:{key}".encode()).decode("ascii")
-    _git(
-        bare,
-        "-c",
-        "http.followRedirects=false",
-        "-c",
-        f"core.hooksPath={os.devnull}",
-        "-c",
-        "protocol.file.allow=never",
-        "clone",
-        "--bare",
-        "--depth=1",
-        *([f"--branch={tag}"] if tag else []),
-        "--",
-        f"{origin}/git/{request.dataset}.git",
-        ".",
-        auth={
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": f"http.{origin}/.extraHeader",
-            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
-        },
-        timeout=300,
-    )
-
-
 def _list_files(bare: Path, origin: str, dataset: str) -> list[DatasetFile]:
     tree = _git(bare, "ls-tree", "-rlz", "HEAD", timeout=60)
     files: list[DatasetFile] = []
@@ -352,16 +241,15 @@ def _list_files(bare: Path, origin: str, dataset: str) -> list[DatasetFile]:
         if b".git/annex/objects/" not in target:
             continue
         key = target.rsplit(b"/", 1)[-1].decode("ascii", errors="replace")
-        match = _ANNEX_KEY_RE.fullmatch(key) if len(key) <= 255 else None
-        if match is None:
+        parsed = parse_annex_key(key)
+        if parsed is None:
             raise TransferError(f"Malformed git-annex key in {rel!r}.")
-        chunk = match["chunk"]
-        sha256, md5 = (None, None) if chunk else _hashes_from_annex_key(key)
+        f_size, sha256, md5 = parsed
         files.append(
             DatasetFile(
                 path=rel,
                 url=f"{origin}/o/{dataset}/{key}",
-                size=None if chunk else int(match["size"]),
+                size=f_size,
                 sha256=sha256,
                 md5=md5,
             )
@@ -406,11 +294,11 @@ def _find_host(request: DownloadRequest, key: str, hosts: Sequence[str]) -> str:
     raise error
 
 
-@contextmanager
-def open_data_host_source(
+def resolve_data_host(
     request: DownloadRequest,
-) -> Iterator[tuple[list[DatasetFile], TransferBackend]]:
-    """Yield files and a backend while the temporary bare clone exists."""
+    select_fn: Callable[[DownloadRequest, list[DatasetFile]], list[DatasetFile]],
+) -> tuple[list[DatasetFile], list[DatasetFile], PythonBackend]:
+    """Clone metadata, validate target, stage git blobs, and return HTTPS backend."""
     key, api_url = resolve_credentials()
     if not key:
         raise TransportError(
@@ -418,12 +306,76 @@ def open_data_host_source(
             "set NEMAR_API_KEY or run nemar auth login.",
             status_code=404,
         )
+    tag = None if request.requested_tag == "latest" else request.requested_tag
+    if tag is not None and (".." in tag or not _SAFE_TAG_RE.fullmatch(tag)):
+        raise ValueError(f"Invalid version tag {tag!r}.")
+
     origin = _find_host(request, key, allowed_data_hosts(api_url))
+    basic = base64.b64encode(f"nemar:{key}".encode()).decode("ascii")
+
     with tempfile.TemporaryDirectory(prefix="nemar_dh_") as tmp:
         bare = Path(tmp) / f"{request.dataset}.git"
         bare.mkdir()
-        _clone(origin, key, bare, request)
-        yield (
-            _list_files(bare, origin, request.dataset),
-            _DataHostBackend(bare_dir=bare, origin=origin, key=key),
+        _git(
+            bare,
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "protocol.file.allow=never",
+            "clone",
+            "--bare",
+            "--depth=1",
+            *([f"--branch={tag}"] if tag else []),
+            "--",
+            f"{origin}/git/{request.dataset}.git",
+            ".",
+            auth={
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"http.{origin}/.extraHeader",
+                "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+            },
+            timeout=300,
         )
+        files = _list_files(bare, origin, request.dataset)
+        selected = select_fn(request, files)
+        check_private_target(request.target_path, files, selected)
+
+        git_pending = partition_pending(
+            [f for f in selected if f.git_sha1 is not None],
+            target_dir=request.target_path,
+            policy=request.verify,
+            pre_transfer=True,
+        )
+        if git_pending:
+            request.target_path.mkdir(parents=True, exist_ok=True)
+            batch: list[tuple[str, str]] = []
+            batch_bytes = 0
+            for f in git_pending:
+                assert f.git_sha1 is not None
+                if batch and batch_bytes + (f.size or 0) > MULTIPART_THRESHOLD_BYTES:
+                    blobs = _read_git_blobs(bare, [oid for _, oid in batch])
+                    for rel, oid in batch:
+                        with staged(request.target_path / rel) as stage_p:
+                            stage_p.write_bytes(blobs[oid])
+                    batch.clear()
+                    batch_bytes = 0
+                batch.append((f.path, f.git_sha1))
+                batch_bytes += f.size or 0
+            if batch:
+                blobs = _read_git_blobs(bare, [oid for _, oid in batch])
+                for rel, oid in batch:
+                    with staged(request.target_path / rel) as stage_p:
+                        stage_p.write_bytes(blobs[oid])
+
+    origin_u = httpx.URL(origin)
+
+    def _bearer_auth(req: httpx.Request) -> httpx.Request:
+        if (req.url.scheme, req.url.netloc) == (origin_u.scheme, origin_u.netloc):
+            req.headers["Authorization"] = f"Bearer {key}"
+        else:
+            req.headers.pop("Authorization", None)
+        return req
+
+    return files, selected, PythonBackend(auth=_bearer_auth)

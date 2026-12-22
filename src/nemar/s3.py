@@ -72,6 +72,7 @@ from nemar._constants import (
     MULTIPART_CHUNK_BYTES,
     MULTIPART_THRESHOLD_BYTES,
     NEMAR_S3_HOST,
+    normalize_version_tag,
 )
 from nemar._models import DatasetFile
 from nemar._pool import run_batch
@@ -99,19 +100,6 @@ def _drain(body: Any, handle: BinaryIO, progress: tqdm) -> None:
         for chunk in body.iter_chunks(chunk_size=CHUNK_BYTES):
             handle.write(chunk)
             progress.update(len(chunk))
-
-
-def _get_whole(
-    client: Any, object_key: str, staging: Path, *, progress: tqdm
-) -> None:
-    """Stream one object into ``staging`` with a single unsigned GetObject."""
-    resp = client.get_object(Bucket=NEMAR_S3_BUCKET, Key=object_key)
-    # closing() wraps the body before open() is attempted: if opening the file
-    # raises (ENOSPC, EMFILE, a read-only mount), _drain never runs, and an
-    # unclosed body pins its pooled connection for as long as the traceback is
-    # retained.
-    with closing(resp["Body"]) as body, open(staging, "wb") as handle:
-        _drain(body, handle, progress)
 
 
 def _get_ranged(
@@ -153,21 +141,6 @@ def _get_ranged(
         # of separate files, one bad range makes the whole object garbage, so
         # fail fast rather than aggregating.
         list(executor.map(part, range(0, size, chunk)))
-
-
-def _normalize_version(version: str) -> str:
-    """Normalize a version tag to the ``v<X.Y.Z>`` form S3 keys use.
-
-    Accepts ``"v1.0.2"`` (passes through), ``"1.0.2"`` (gains a ``v``
-    prefix), or surrounding whitespace (stripped). Empty / whitespace-
-    only input is a caller error.
-    """
-    version = version.strip()
-    if not version:
-        raise ValueError("version must not be empty.")
-    if version[0].isdigit():
-        return f"v{version}"
-    return version
 
 
 def s3_object_url(dataset: str, annex_key: str) -> str:
@@ -219,7 +192,7 @@ def version_url(dataset: str, version: str) -> str:
         URL is unsigned; access depends on the dataset's bucket policy.
 
     """
-    return f"{NEMAR_S3_HOST}/{dataset}/version/{_normalize_version(version)}.json"
+    return f"{NEMAR_S3_HOST}/{dataset}/version/{normalize_version_tag(version)}.json"
 
 
 def version_summary_url(dataset: str, version: str) -> str:
@@ -230,9 +203,8 @@ def version_summary_url(dataset: str, version: str) -> str:
     parsing the full manifest. Same public-read contract as
     :func:`version_url`.
     """
-    return (
-        f"{NEMAR_S3_HOST}/{dataset}/version/{_normalize_version(version)}-summary.json"
-    )
+    tag = normalize_version_tag(version)
+    return f"{NEMAR_S3_HOST}/{dataset}/version/{tag}-summary.json"
 
 
 def archive_url(dataset: str, version: str) -> str:
@@ -254,7 +226,7 @@ def archive_url(dataset: str, version: str) -> str:
        :func:`nemar.download_files`) when the archive is not
        yet available.
     """
-    return f"{NEMAR_S3_HOST}/{dataset}/archives/{_normalize_version(version)}.zip"
+    return f"{NEMAR_S3_HOST}/{dataset}/archives/{normalize_version_tag(version)}.zip"
 
 
 def annex_key_for(file: DatasetFile) -> str | None:
@@ -450,7 +422,14 @@ class S3Backend:
                                 progress=progress,
                             )
                         else:
-                            _get_whole(client, object_key, staging, progress=progress)
+                            resp = client.get_object(
+                                Bucket=NEMAR_S3_BUCKET, Key=object_key
+                            )
+                            with (
+                                closing(resp["Body"]) as body,
+                                open(staging, "wb") as handle,
+                            ):
+                                _drain(body, handle, progress)
                 except Exception as exc:
                     raise S3Error(
                         f"S3 fetch failed for {file.path!r} (s3://{s3_path}): {exc}"

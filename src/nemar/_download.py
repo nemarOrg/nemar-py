@@ -12,18 +12,15 @@ from tqdm.auto import tqdm
 
 from nemar._backend import TransferBackend
 from nemar._client import NEMARClient
-from nemar._constants import DATASET_ID_RE, DEFAULT_DATA_URL
+from nemar._constants import DATASET_ID_RE, DEFAULT_DATA_URL, normalize_version_tag
 from nemar._models import (
     DatasetFile,
     DatasetIndex,
     DatasetVersion,
     VersionManifest,
 )
-from nemar._private import check_private_target, open_data_host_source
-from nemar._request import (
-    DownloadRequest,
-    _normalize_version_tag,
-)
+from nemar._private import resolve_data_host
+from nemar._request import DownloadRequest
 from nemar._selection import raise_if_unmatched_includes, select_files
 from nemar._transfer import select_backend
 from nemar._verification import (
@@ -184,7 +181,10 @@ class _MetadataResult:
 
 
 def _check_local_compatibility(
-    target_path: Path, *, dataset: str, tag: str,
+    target_path: Path,
+    *,
+    dataset: str,
+    tag: str,
 ) -> None:
     """Raise if downloading ``dataset`` ``tag`` into ``target_path`` would clobber data.
 
@@ -227,9 +227,7 @@ def _check_local_compatibility(
     # turn the first key into ``"﻿DatasetDOI"`` and silently fail
     # the DOI check.
     try:
-        payload = json.loads(
-            dataset_description_path.read_text(encoding="utf-8-sig")
-        )
+        payload = json.loads(dataset_description_path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
         raise LocalTargetError(
             f"Could not parse local {dataset_description_path} as JSON."
@@ -248,9 +246,7 @@ def _check_local_compatibility(
     version = payload.get("Version")
     if version is not None and not isinstance(version, str):
         raise LocalTargetError('Local "Version" must be a string when present.')
-    local_version_tag = (
-        _normalize_version_tag(version) if version is not None else None
-    )
+    local_version_tag = normalize_version_tag(version) if version is not None else None
 
     expected_doi = _DOI_PREFIX_TEMPLATE.format(dataset=dataset)
     canonical_local_doi = _DOI_PREFIX_TEMPLATE.format(dataset=local_dataset_id)
@@ -331,9 +327,7 @@ def _select_files_for_request(
     raise_if_unmatched_includes(result, filenames=[file.path for file in files])
     selected_files = list(result.selected)
     if request.no_data:
-        selected_files = [
-            file for file in selected_files if file.git_sha1 is not None
-        ]
+        selected_files = [file for file in selected_files if file.git_sha1 is not None]
     return selected_files
 
 
@@ -344,41 +338,26 @@ def _transfer_and_verify(
     selected_tag: str,
     datalad_url: str | None = None,
     backend: TransferBackend | None = None,
+    selected_files: list[DatasetFile] | None = None,
 ) -> None:
-    """Guard the target, transfer the pending files, then verify.
-
-    Local-compatibility check + case-collision guard run before any bytes
-    move. ``partition_pending`` trusts size only (cheap) to decide what
-    still needs transferring.
-
-    By default the post-transfer
-    :func:`~nemar._verification.assert_all_present` is the integrity gate
-    over the *whole* selection with the caller's policy: it hashes every
-    selected file, so a locally-present file with the right size but wrong
-    content is caught too — not just the freshly written bytes.
-
-    With ``request.trust_existing`` the already-present files (size-trusted
-    by ``partition_pending`` and not transferred this run) are not
-    re-hashed; only the freshly transferred bytes get the full hash gate.
-    This trades that corrupted-local-file guarantee for a fast idempotent
-    re-run, and is strictly opt-in.
-    """
-    selected_files = _select_files_for_request(request, files)
+    """Guard the target, transfer the pending files, then verify."""
+    if selected_files is None:
+        selected_files = _select_files_for_request(request, files)
     if backend is None:
         _check_local_compatibility(
             request.target_path, dataset=request.dataset, tag=selected_tag
         )
-    else:
-        check_private_target(request.target_path, files, selected_files)
-    if _target_has_files_without_description(request.target_path):
+    if (
+        request.target_path.is_dir()
+        and next(request.target_path.iterdir(), None) is not None
+        and not (request.target_path / _DATASET_DESCRIPTION_FILENAME).exists()
+    ):
         tqdm.write(
             "Target directory is not empty and has no dataset_description.json. "
             "Continuing so interrupted downloads can resume."
         )
     request.target_path.mkdir(parents=True, exist_ok=True)
-    collisions = detect_case_collisions(
-        selected_files, target_dir=request.target_path
-    )
+    collisions = detect_case_collisions(selected_files, target_dir=request.target_path)
     if collisions:
         examples = "; ".join(f"{a} <-> {b}" for a, b in collisions[:5])
         raise SelectionError(
@@ -458,28 +437,13 @@ def _run(request: DownloadRequest) -> None:
         )
         return
 
-    with open_data_host_source(request) as (files, backend):
-        _transfer_and_verify(
-            request,
-            files,
-            selected_tag=request.requested_tag or "HEAD",
-            backend=backend,
-        )
-
-
-def _target_has_files_without_description(target_dir: Path) -> bool:
-    """Report whether ``target_dir`` has files but no ``dataset_description.json``.
-
-    The case where the orchestrator logs the resume-friendly notice
-    after :func:`_check_local_compatibility` returns silently. Kept
-    separate because it is a fact about the directory's contents, not
-    about the dataset identity — the compatibility checker treats
-    these three "nothing to compare" cases (missing dir, empty dir,
-    no description) as indistinguishable, but the orchestrator wants
-    to log only the third.
-    """
-    if not target_dir.exists():
-        return False
-    if next(target_dir.iterdir(), None) is None:
-        return False
-    return not (target_dir / _DATASET_DESCRIPTION_FILENAME).exists()
+    files, selected_files, backend = resolve_data_host(
+        request, _select_files_for_request
+    )
+    _transfer_and_verify(
+        request,
+        files,
+        selected_tag=request.requested_tag or "HEAD",
+        backend=backend,
+        selected_files=selected_files,
+    )

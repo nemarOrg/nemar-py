@@ -35,3 +35,11 @@ MULTIPART_THRESHOLD_BYTES = 64 * 1024 * 1024
 
 #: Size of each ranged part of a multipart download.
 MULTIPART_CHUNK_BYTES = 16 * 1024 * 1024
+
+
+def normalize_version_tag(version: str, *, name: str = "version") -> str:
+    """Normalize a version tag to the ``v<X.Y.Z>`` form."""
+    cleaned = version.strip()
+    if not cleaned:
+        raise ValueError(f"{name} must not be empty.")
+    return f"v{cleaned}" if cleaned[0].isdigit() else cleaned

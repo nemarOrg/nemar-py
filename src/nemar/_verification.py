@@ -123,9 +123,7 @@ def partition_pending(
     real gate -- a file with the right size but wrong content is caught
     there, not here.
     """
-    effective_policy = (
-        replace(policy, verify_hash=False) if pre_transfer else policy
-    )
+    effective_policy = replace(policy, verify_hash=False) if pre_transfer else policy
     return [
         file
         for file in files
@@ -259,34 +257,27 @@ def _describe_failure(file: DatasetFile, path: Path, result: VerifyResult) -> st
     if result is VerifyResult.SIZE_MISMATCH:
         actual = path.stat().st_size if path.exists() else 0
         return (
-            f"Size mismatch for {file.path}: expected {file.size} bytes, "
-            f"got {actual}."
+            f"Size mismatch for {file.path}: expected {file.size} bytes, got {actual}."
         )
     if result is VerifyResult.HASH_MISMATCH:
         return f"Checksum mismatch for {file.path}."
     if result is VerifyResult.ERROR_SENTINEL:
-        snippet = _read_error_snippet(path)
-        return (
-            f"NEMAR returned an error payload instead of {file.path}: {snippet}"
-        )
+        snippet = "<unreadable>"
+        try:
+            with path.open("rb") as fh:
+                payload = json.loads(fh.read(512))
+            if isinstance(payload, dict):
+                snippet = str(payload.get("error") or payload.get("message") or "")[
+                    :200
+                ]
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            pass
+        return f"NEMAR returned an error payload instead of {file.path}: {snippet}"
     # Unreachable: VerifyResult.OK is filtered out by the caller. This
     # exists only to satisfy the type checker on enum exhaustiveness.
     return (  # pragma: no cover
         f"Unknown verification result for {file.path}: {result!r}"
     )
-
-
-def _read_error_snippet(path: Path) -> str:
-    try:
-        with path.open("rb") as handle:
-            head = handle.read(512)
-        payload = json.loads(head)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return "<unreadable>"
-    if isinstance(payload, dict):
-        message = payload.get("error") or payload.get("message") or ""
-        return str(message)[:200]
-    return "<unreadable>"
 
 
 def _filesystem_is_case_insensitive(target_dir: Path) -> bool:
