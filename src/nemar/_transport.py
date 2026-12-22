@@ -117,19 +117,23 @@ def fetch_json(
                 )
             body = response.content
             if gunzip and body.startswith(b"\x1f\x8b"):  # gzip magic number
-                return json.loads(_gunzip(body))
+                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                data = decomp.decompress(body, _MAX_GUNZIP_BYTES)
+                if decomp.unconsumed_tail:
+                    raise zlib.error(
+                        f"decompressed body exceeds {_MAX_GUNZIP_BYTES} bytes"
+                    )
+                if not decomp.eof:
+                    raise EOFError("truncated gzip body")
+                return json.loads(data)
             return response.json()
         except policy.retryable_exceptions as exc:
             if attempt == last_attempt:
-                raise TransportError(
-                    f"Network error when {what}: {exc}"
-                ) from exc
+                raise TransportError(f"Network error when {what}: {exc}") from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise TransportError(f"Invalid JSON when {what}: {url}") from exc
         except (httpx.DecodingError, EOFError, zlib.error) as exc:
-            raise TransportError(
-                f"Invalid compressed body when {what}: {url}"
-            ) from exc
+            raise TransportError(f"Invalid compressed body when {what}: {url}") from exc
         except httpx.HTTPError as exc:
             raise TransportError(f"Error when {what}: {exc}") from exc
         except _RetryableError as exc:
@@ -145,17 +149,6 @@ def fetch_json(
         time.sleep(delay)
 
     raise TransportError(f"Unexpected retry exhaustion when {what}.")
-
-
-def _gunzip(body: bytes) -> bytes:
-    """Decompress one gzip member, refusing output over ``_MAX_GUNZIP_BYTES``."""
-    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    data = decompressor.decompress(body, _MAX_GUNZIP_BYTES)
-    if decompressor.unconsumed_tail:
-        raise zlib.error(f"decompressed body exceeds {_MAX_GUNZIP_BYTES} bytes")
-    if not decompressor.eof:
-        raise EOFError("truncated gzip body")
-    return data
 
 
 def _response_detail(response: httpx.Response) -> str:

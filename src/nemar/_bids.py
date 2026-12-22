@@ -54,13 +54,13 @@ class BidsPath:
         stem, extension = _split_extension(filename)
         entities: dict[str, str] = {}
 
-        for dirname in semantic_parts[:-1]:
-            _add_entity_from_token(entities, dirname)
+        for token in (*semantic_parts[:-1], *stem.split("_")[:-1]):
+            if "-" in token:
+                k, v = token.split("-", 1)
+                if k and v:
+                    entities[normalize_entity_key(k)] = v
 
         filename_tokens = stem.split("_")
-        for token in filename_tokens[:-1]:
-            _add_entity_from_token(entities, token)
-
         suffix = (
             filename_tokens[-1] if filename_tokens and filename_tokens[-1] else None
         )
@@ -157,14 +157,6 @@ def _split_extension(filename: str) -> tuple[str, str | None]:
     return filename[: -len(path.suffix)], path.suffix.lower()
 
 
-def _add_entity_from_token(entities: dict[str, str], token: str) -> None:
-    if "-" not in token:
-        return
-    key, value = token.split("-", 1)
-    if key and value:
-        entities[normalize_entity_key(key)] = value
-
-
 def _parse_datatype(parts: tuple[str, ...]) -> str | None:
     directories = parts[:-1]
     for index, dirname in enumerate(directories):
@@ -201,31 +193,36 @@ def build_bids_query(
     the matcher that consumes it.
     """
     entities = _normalize_entity_mapping(entity)
-    _add_entity_filter(entities, "sub", subject)
-    _add_entity_filter(entities, "ses", session)
-    _add_entity_filter(entities, "task", task)
-    _add_entity_filter(entities, "run", run)
-    _add_entity_filter(entities, "acq", acquisition)
+    for ent_key, ent_val in (
+        ("sub", subject),
+        ("ses", session),
+        ("task", task),
+        ("run", run),
+        ("acq", acquisition),
+    ):
+        vals = _normalize_entity_values(ent_key, ent_val)
+        if vals:
+            entities[ent_key] = vals
 
-    # Default to ``raw`` scope when none is supplied. Without this,
-    # a subject/session query would also match files under
-    # ``derivatives/<pipeline>/sub-X/...`` because the BIDS subject
-    # entity appears in both the raw tree and any subject-scoped
-    # derivative — surprising over-fetch (we've seen 260 MB of
-    # epoched derivatives sneak in on a sub-02 query against
-    # nm000133). The explicit choices are unchanged: callers who
-    # want a derivative pipeline, stimuli, sourcedata, or code pass
-    # ``scope=`` directly (e.g. ``scope="derivatives", pipeline=...``).
     if scope is None:
         scope = "raw"
+    scopes = tuple(v.lower() for v in _normalize_values(scope))
+    invalid = sorted(set(scopes) - DATASET_SCOPES)
+    if invalid:
+        expected = ", ".join(sorted(DATASET_SCOPES))
+        raise ValueError(
+            f"Unknown BIDS dataset scope(s): {', '.join(invalid)}. "
+            f"Expected one of: {expected}."
+        )
     return BidsQuery(
         entities=entities,
         datatypes=_normalize_values(datatype),
         suffixes=_normalize_values(suffix),
         extensions=tuple(
-            _normalize_extension(v) for v in _normalize_values(extension)
+            v.lower() if v.startswith(".") else f".{v.lower()}"
+            for v in _normalize_values(extension)
         ),
-        scopes=_normalize_scopes(scope),
+        scopes=scopes,
         pipelines=_normalize_values(pipeline),
     )
 
@@ -256,16 +253,6 @@ def _normalize_entity_mapping(
     return out
 
 
-def _add_entity_filter(
-    entities: dict[str, tuple[str, ...]],
-    key: str,
-    value: str | Iterable[str] | None,
-) -> None:
-    values = _normalize_entity_values(key, value)
-    if values:
-        entities[key] = values
-
-
 def _normalize_entity_values(key: str, values: Any) -> tuple[str, ...]:
     normalized_key = normalize_entity_key(key)
     out = []
@@ -283,25 +270,6 @@ def _normalize_values(values: Any) -> tuple[str, ...]:
     if not isinstance(values, Iterable):
         return (str(values),)
     return tuple(str(value) for value in values)
-
-
-def _normalize_extension(value: str) -> str:
-    value = value.lower()
-    if not value.startswith("."):
-        value = "." + value
-    return value
-
-
-def _normalize_scopes(values: Any) -> tuple[str, ...]:
-    scopes = tuple(value.lower() for value in _normalize_values(values))
-    invalid = sorted(set(scopes) - DATASET_SCOPES)
-    if invalid:
-        expected = ", ".join(sorted(DATASET_SCOPES))
-        raise ValueError(
-            "Unknown BIDS dataset scope(s): "
-            f"{', '.join(invalid)}. Expected one of: {expected}."
-        )
-    return scopes
 
 
 def _path_matches(path: BidsPath, query: BidsQuery) -> bool:

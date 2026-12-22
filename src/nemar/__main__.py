@@ -1,8 +1,7 @@
 """Command line interface for NEMAR downloads and ``python -m nemar`` entry point."""
 
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated
 
 import typer
 
@@ -11,107 +10,6 @@ from nemar._constants import DEFAULT_DATA_URL
 from nemar._download import download, fetch_dataset_index
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
-
-
-@dataclass(frozen=True)
-class _BidsFilterArgs:
-    """Bundle of the 11 BIDS-filter options the CLI repeats per subcommand.
-
-    Held as a dataclass so future subcommands (``dry-run``, ``list-files``,
-    ``verify``) can accept the same shape without duplicating the option
-    declarations. ``to_download_kwargs`` returns the dict shape that the
-    public ``download()`` function (and any future filter-aware command)
-    expects.
-    """
-
-    include: list[str] | None
-    exclude: list[str] | None
-    subject: list[str] | None
-    session: list[str] | None
-    task: list[str] | None
-    run: list[str] | None
-    acquisition: list[str] | None
-    datatype: list[str] | None
-    suffix: list[str] | None
-    extension: list[str] | None
-    scope: list[str] | None
-    pipeline: list[str] | None
-    entity: list[str] | None
-
-    def to_download_kwargs(self) -> dict[str, Any]:
-        """Return the kwargs slice that maps onto ``download(...)``."""
-        return {
-            "include": self.include,
-            "exclude": self.exclude,
-            "subject": self.subject,
-            "session": self.session,
-            "task": self.task,
-            "run": self.run,
-            "acquisition": self.acquisition,
-            "datatype": self.datatype,
-            "suffix": self.suffix,
-            "extension": self.extension,
-            "scope": self.scope,
-            "pipeline": self.pipeline,
-            "entity": self.entity,
-        }
-
-
-def _merge_scopes(
-    explicit: list[str] | None,
-    *,
-    stimuli: bool,
-    derivatives: bool,
-    sourcedata: bool = False,
-) -> list[str] | None:
-    """Combine explicit ``--scope`` with the scope convenience flags.
-
-    If the caller passed ``--scope`` explicitly we honor it untouched
-    (their list is the contract). Otherwise we keep the orchestrator's
-    default of ``raw`` and additionally include ``stimuli``,
-    ``derivatives`` and/or ``sourcedata`` when their flags are set.
-    """
-    if explicit:
-        return explicit
-    if not (stimuli or derivatives or sourcedata):
-        return None
-    scopes = ["raw"]
-    if stimuli:
-        scopes.append("stimuli")
-    if derivatives:
-        scopes.append("derivatives")
-    if sourcedata:
-        scopes.append("sourcedata")
-    return scopes
-
-
-def _print_resolved_params(
-    *,
-    dataset: str,
-    tag: str | None,
-    target_dir: Path | None,
-    bids_filters: _BidsFilterArgs,
-    downloader: str,
-    max_concurrent_downloads: int,
-    metadata_timeout: float,
-    no_data: bool,
-    data_url: str,
-) -> None:
-    """Echo the resolved download knobs to stderr before starting work."""
-    typer.secho("nemar-py download parameters:", err=True, bold=True)
-    typer.secho(f"  dataset           = {dataset}", err=True)
-    typer.secho(f"  tag               = {tag or 'latest'}", err=True)
-    typer.secho(f"  target_dir        = {target_dir or dataset}", err=True)
-    typer.secho(f"  scope             = {bids_filters.scope or '[raw]'}", err=True)
-    typer.secho(f"  subject           = {bids_filters.subject}", err=True)
-    typer.secho(f"  task              = {bids_filters.task}", err=True)
-    typer.secho(f"  include           = {bids_filters.include}", err=True)
-    typer.secho(f"  exclude           = {bids_filters.exclude}", err=True)
-    typer.secho(f"  downloader        = {downloader}", err=True)
-    typer.secho(f"  jobs              = {max_concurrent_downloads}", err=True)
-    typer.secho(f"  metadata_timeout  = {metadata_timeout}s", err=True)
-    typer.secho(f"  no_data           = {no_data}", err=True)
-    typer.secho(f"  data_url          = {data_url}", err=True)
 
 
 @app.command(name="download")
@@ -307,10 +205,7 @@ def download_cli(
         bool,
         typer.Option(
             "--stimuli",
-            help=(
-                "Include the ``stimuli`` scope alongside the default "
-                "``raw`` scope."
-            ),
+            help=("Include the ``stimuli`` scope alongside the default ``raw`` scope."),
         ),
     ] = False,
     derivatives: Annotated[
@@ -318,8 +213,7 @@ def download_cli(
         typer.Option(
             "--derivatives",
             help=(
-                "Include the ``derivatives`` scope alongside the default "
-                "``raw`` scope."
+                "Include the ``derivatives`` scope alongside the default ``raw`` scope."
             ),
         ),
     ] = False,
@@ -372,41 +266,50 @@ def download_cli(
     ] = DEFAULT_DATA_URL,
 ) -> None:
     """Download public or authenticated NEMAR datasets."""
-    bids_filters = _BidsFilterArgs(
-        include=include,
-        exclude=exclude,
-        subject=subject,
-        session=session,
-        task=task,
-        run=run,
-        acquisition=acquisition,
-        datatype=datatype,
-        suffix=suffix,
-        extension=extension,
-        scope=_merge_scopes(
-            scope, stimuli=stimuli, derivatives=derivatives, sourcedata=sourcedata
-        ),
-        pipeline=pipeline,
-        entity=entity,
-    )
+    resolved_scope = scope
+    if not resolved_scope and (stimuli or derivatives or sourcedata):
+        resolved_scope = [
+            "raw",
+            *(["stimuli"] if stimuli else []),
+            *(["derivatives"] if derivatives else []),
+            *(["sourcedata"] if sourcedata else []),
+        ]
     if verbose:
-        _print_resolved_params(
-            dataset=dataset,
-            tag=tag,
-            target_dir=target_dir,
-            bids_filters=bids_filters,
-            downloader=downloader,
-            max_concurrent_downloads=max_concurrent_downloads,
-            metadata_timeout=metadata_timeout,
-            no_data=no_data,
-            data_url=data_url,
-        )
+        typer.secho("nemar-py download parameters:", err=True, bold=True)
+        for label, val in (
+            ("dataset", dataset),
+            ("tag", tag or "latest"),
+            ("target_dir", target_dir or dataset),
+            ("scope", resolved_scope or "[raw]"),
+            ("subject", subject),
+            ("task", task),
+            ("include", include),
+            ("exclude", exclude),
+            ("downloader", downloader),
+            ("jobs", max_concurrent_downloads),
+            ("metadata_timeout", f"{metadata_timeout}s"),
+            ("no_data", no_data),
+            ("data_url", data_url),
+        ):
+            typer.secho(f"  {label:<17} = {val}", err=True)
     try:
         download(
             dataset=dataset,
             tag=tag,
             target_dir=target_dir,
-            **bids_filters.to_download_kwargs(),
+            include=include,
+            exclude=exclude,
+            subject=subject,
+            session=session,
+            task=task,
+            run=run,
+            acquisition=acquisition,
+            datatype=datatype,
+            suffix=suffix,
+            extension=extension,
+            scope=resolved_scope,
+            pipeline=pipeline,
+            entity=entity,
             downloader=downloader,
             verify_hash=verify_hash,
             verify_size=verify_size,

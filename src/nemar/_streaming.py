@@ -23,7 +23,7 @@ vocabulary rather than maintaining disjoint duplicates.
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -71,7 +71,7 @@ class PythonBackend:
         self,
         *,
         endpoint: DataEndpoint | None = None,
-        auth: httpx.Auth | None = None,
+        auth: httpx.Auth | Callable[[httpx.Request], httpx.Request] | None = None,
     ) -> None:
         self.endpoint = endpoint
         self.auth = auth
@@ -105,17 +105,7 @@ class PythonBackend:
             max_connections=max(1, max_concurrent_downloads * 2),
             max_keepalive_connections=max(1, max_concurrent_downloads),
         )
-        with httpx.Client(
-            follow_redirects=False,
-            timeout=stream_timeout,
-            headers={
-                "accept": "*/*",
-                "user-agent": f"nemar-py/{__version__}",
-            },
-            limits=limits,
-            verify=True,
-            auth=self.auth,
-        ) as client:
+        with _build_client(stream_timeout, limits=limits, auth=self.auth) as client:
             with tqdm(
                 total=total,
                 desc="Overall",
@@ -243,7 +233,7 @@ def download_one(
 
     owns_client = client is None
     if client is None:
-        client = _build_oneshot_client(stream_timeout)
+        client = _build_client(stream_timeout)
     progress = tqdm(disable=True, leave=False)
     try:
         return _stream_with_retries(
@@ -262,21 +252,20 @@ def download_one(
             client.close()
 
 
-def _build_oneshot_client(stream_timeout: float) -> httpx.Client:
-    """Build a short-lived ``httpx.Client`` for the single-file path.
-
-    Mirrors the headers / redirect / verify posture of the bulk client
-    in ``_transfer_with_python`` but omits the multi-connection pool
-    caps — a one-shot client only handles one file at a time.
-    """
+def _build_client(
+    stream_timeout: float,
+    *,
+    limits: httpx.Limits | None = None,
+    auth: httpx.Auth | Callable[[httpx.Request], httpx.Request] | None = None,
+) -> httpx.Client:
+    """Build an ``httpx.Client`` with standard headers and no auto-redirect."""
     return httpx.Client(
         follow_redirects=False,
         timeout=stream_timeout,
-        headers={
-            "accept": "*/*",
-            "user-agent": f"nemar-py/{__version__}",
-        },
+        headers={"accept": "*/*", "user-agent": f"nemar-py/{__version__}"},
+        limits=limits or httpx.Limits(),
         verify=True,
+        auth=auth,
     )
 
 
@@ -360,7 +349,7 @@ def _file_response(
     """
     with ExitStack() as stack:
         if client is None:
-            client = stack.enter_context(_build_oneshot_client(stream_timeout))
+            client = stack.enter_context(_build_client(stream_timeout))
         request = client.build_request(
             "GET", file.url, headers=headers, timeout=stream_timeout
         )
