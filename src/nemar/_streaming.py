@@ -43,7 +43,7 @@ from nemar._verification import (
 )
 from nemar._verification import check as _verify_check
 from nemar._version import __version__
-from nemar.errors import TransferError, VerificationError
+from nemar.errors import EndpointError, TransferError, VerificationError
 
 
 class PythonBackend:
@@ -67,8 +67,14 @@ class PythonBackend:
       instead of the requested 206 for a Range request.
     """
 
-    def __init__(self, *, endpoint: DataEndpoint | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        endpoint: DataEndpoint | None = None,
+        auth: httpx.Auth | None = None,
+    ) -> None:
         self.endpoint = endpoint
+        self.auth = auth
 
     def transfer(
         self,
@@ -108,6 +114,7 @@ class PythonBackend:
             },
             limits=limits,
             verify=True,
+            auth=self.auth,
         ) as client:
             with tqdm(
                 total=total,
@@ -376,7 +383,8 @@ def _file_response(
                 original = httpx.URL(file.url)
                 auth = client.auth
                 if (request.url.scheme, request.url.netloc) != (
-                    original.scheme, original.netloc
+                    original.scheme,
+                    original.netloc,
                 ):
                     request.headers.pop("authorization", None)
                     request.headers.pop("cookie", None)
@@ -391,8 +399,11 @@ def _file_response(
             if redirects > client.max_redirects:
                 raise TransferError(f"Too many redirects while downloading {file.path}")
             next_request = response.next_request
+            if request.url.scheme == "https" and next_request.url.scheme != "https":
+                raise EndpointError("Refusing HTTPS-to-HTTP downgrade redirect.")
             if (next_request.url.scheme, next_request.url.netloc) != (
-                request.url.scheme, request.url.netloc
+                request.url.scheme,
+                request.url.netloc,
             ):
                 auth = None
             request = next_request
@@ -464,8 +475,11 @@ def _transfer_one_attempt(
         staging.unlink()
 
     with _file_response(
-        file, client=client, headers=request_headers,
-        stream_timeout=stream_timeout, endpoint=endpoint,
+        file,
+        client=client,
+        headers=request_headers,
+        stream_timeout=stream_timeout,
+        endpoint=endpoint,
     ) as response:
         # A 416 against a Range request means the server's view of
         # the object has changed (object shorter than ``local_size``, or
